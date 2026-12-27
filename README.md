@@ -33,13 +33,13 @@ If Keyll can't be reached, the run stops after step 2. The watcher never blocks 
 | `rails` | Your local limits: mode, never-block list, blocks per hour, whether deleting is allowed, blocks in the last hour |
 | `trustedKeys` | The IDs of the signing keys this watcher trusts |
 | `errors` | Error messages from this run, if any |
-| `keys[]` | Per key: ID, uid, display name, creation time, whether this watcher has it blocked, and a summary of its settings (below) |
+| `keys[]` | Per key: ID, uid, display name, creation time, whether it carries a Keyll block (and on Google Cloud, whether the saved restrictions can be read), and a summary of its settings (below) |
 
 Key settings per provider:
 
 | Provider | Sent |
 |---|---|
-| Google Cloud | Which APIs the key's restrictions allow, its restriction type (browser, server, Android, iOS), whether it's unrestricted |
+| Google Cloud | Which APIs the key's restrictions allow, its restriction type (browser, server, Android, iOS), whether it's unrestricted, whether it has a block's restrictions |
 | Anthropic | Status (active, inactive), workspace ID, whether it belongs to a user or a service account, expiry |
 | OpenAI | Project ID and name, owner type, whether the owner still has access, last use, expiry |
 | OpenRouter | Disabled or not, workspace ID, credit limit, remaining credit and reset period, expiry, last use |
@@ -92,6 +92,8 @@ These limits are set where the watcher runs. Keyll can't change them, so they ho
 | The watcher's own credential | always | never blocked |
 
 Restores are limited too. A restore only undoes a block this watcher made, for the incident that made it, and puts back exactly what the key had before: on Google Cloud the saved restrictions, on OpenAI the saved permissions, on Anthropic and OpenRouter the key's previous state. If someone changed the key by hand in the meantime, the watcher keeps their change.
+
+On Google Cloud the record of a block is on the key itself, so it can be damaged there or outlive the watcher that wrote it. Where the watcher can't tell what a key had before, it changes nothing: it doesn't restore a key whose saved restrictions are missing or can't be read, and it doesn't block a key that already has a block's restrictions without the record. If someone changed a key after a block and the old marker stayed, the watcher can block it again, and then saves the restrictions that person set.
 
 OpenAI blocks need the opt-in because OpenAI's API never says what a key's permissions are, and an empty permission list means all of them. With `KEYLL_OPENAI_BLOCK=recorded-scopes`, the watcher only blocks a key whose current permissions are in your organization's audit log (turn audit logging on). It saves those permissions in its ledger, sets the key to read-only, and writes back exactly what it saved on restore.
 

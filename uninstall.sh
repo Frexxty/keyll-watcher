@@ -22,7 +22,12 @@ G=(--project "$PROJECT" --quiet)
 SA="${SA_NAME}@${PROJECT}.iam.gserviceaccount.com"
 SCHED_SA="${SCHED_SA_NAME}@${PROJECT}.iam.gserviceaccount.com"
 
-BLOCKED="$(gcloud services api-keys list --project "$PROJECT" --format 'value(displayName,annotations)' 2>/dev/null | grep 'keyll.cloud/incident' || true)"
+if ! KEYS="$(gcloud services api-keys list --project "$PROJECT" --format 'value(displayName,annotations)' 2>/dev/null)"; then
+  KEYS=""
+  echo "Couldn't list this project's API keys, so check yourself that none is still blocked by Keyll. A blocked key stays blocked."
+  echo
+fi
+BLOCKED="$(grep 'keyll.cloud/incident' <<<"$KEYS" || true)"
 if [[ -n "$BLOCKED" ]]; then
   echo "These keys are still blocked by Keyll and will stay blocked after uninstalling:"
   echo "$BLOCKED" | cut -f1 | sed 's/^/  /'

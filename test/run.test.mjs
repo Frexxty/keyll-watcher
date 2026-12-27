@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { after, before, beforeEach, test } from "node:test";
 import { loadConfig } from "../src/config.mjs";
-import { ANNOTATIONS, createGcpProvider } from "../src/providers/gcp.mjs";
+import { ANNOTATIONS, BLOCKED_RESTRICTIONS, BLOCK_FALLBACKS, createGcpProvider, encodeSaved, isBlockRestriction, isOff, readSaved } from "../src/providers/gcp.mjs";
 import { capRequests, runOnce } from "../src/run.mjs";
 import { baseEnv, command, fakeKeyll, lastHour, post, startEmulator, strangerKey, tempDir, trusted, WATCHER_ID } from "./helpers.mjs";
 
@@ -43,7 +43,7 @@ test("the heartbeat carries the version, the local rails, the trusted keys and e
   const hello = keyll.sent.hellos[0];
   assert.equal(hello.protocol, 2);
   assert.equal(hello.provider, "gcp");
-  assert.deepEqual(hello.capabilities, { block: "restrictions", restore: true });
+  assert.deepEqual(hello.capabilities, { block: "restrictions", restore: true, replacesOldMarker: true });
   assert.deepEqual(hello.rails, { mode: "enforce", protectedKeys: ["places-server"], maxBlocksPerHour: 3, allowDestructive: false, blocksLastHour: 0 });
   assert.deepEqual(hello.trustedKeys, trusted.map((k) => k.kid));
   const maps = hello.keys.find((k) => k.displayName === "maps-website");
@@ -180,4 +180,102 @@ test("commands that come back with the readings run in the same run", async () =
   assert.equal(await callApi("maps-website", "maps-backend.googleapis.com"), 403);
   assert.equal(keyll.sent.hellos[0].keys.length, 5);
   assert.ok(WATCHER_ID);
+});
+
+/** An edit in the Google Cloud console: the owner can change anything on a key. */
+async function edit(name, change) {
+  const k = await keyNamed(name);
+  const r = await fetch(`${emu.url}/v2/${k.name}?updateMask=${Object.keys(change).join(",")}`, { method: "PATCH", headers: { authorization: "Bearer emulator-access-token" }, body: JSON.stringify(change) });
+  assert.equal(r.status, 200);
+}
+/** Runs one command and returns what the watcher reported. */
+async function send(cmd) {
+  const keyll = withCommands(cmd);
+  await runOnce({ ...deps(), keyll });
+  return keyll.sent.results[0];
+}
+const heartbeatOf = async (name) => {
+  const keyll = fakeKeyll();
+  await runOnce({ ...deps(), keyll });
+  return keyll.sent.hellos[0].keys.find((k) => k.displayName === name);
+};
+const onKey = async (name) => {
+  const { restrictions, annotations } = await keyNamed(name);
+  return { restrictions, annotations };
+};
+const theirs = { browserKeyRestrictions: { allowedReferrers: ["https://new.example.com/*"] }, apiTargets: [{ service: "places.googleapis.com" }] };
+
+test("a key that a person changed after a block, with the marker still on it, can be blocked, and gets their change back", async () => {
+  const ref = await refOf("places-server");
+  const first = command("block", ref);
+  await send(first);
+  await edit("places-server", { restrictions: theirs });
+  assert.equal((await heartbeatOf("places-server")).restrictions.off, false);
+  const second = command("block", ref);
+  assert.equal((await send(second)).ok, true);
+  assert.equal(await callApi("places-server", "places.googleapis.com"), 403);
+  assert.equal((await keyNamed("places-server")).annotations[ANNOTATIONS.incident], second.incidentId);
+  assert.equal((await send(command("restore", ref, first.incidentId))).reason, "not-blocked-by-this-incident", "the old block is history");
+  assert.equal((await send(command("restore", ref, second.incidentId))).ok, true);
+  assert.deepEqual((await keyNamed("places-server")).restrictions, theirs);
+});
+
+test("a key with a block's restrictions and no marker isn't blocked: that would save the block as the original", async () => {
+  const ref = await refOf("places-server");
+  for (const restrictions of [...BLOCK_FALLBACKS, { serverKeyRestrictions: { allowedIps: ["192.0.2.1"] }, apiTargets: theirs.apiTargets }]) {
+    await edit("places-server", { restrictions, annotations: { team: "maps" } });
+    const key = await heartbeatOf("places-server");
+    assert.deepEqual([key.restrictions.off, key.blocked], [true, null]);
+    const before = await onKey("places-server");
+    assert.equal((await send(command("block", ref))).reason, "original-unknown");
+    assert.deepEqual(await onKey("places-server"), before);
+  }
+});
+
+test("a restore never clears a key whose saved restrictions can't be read, or that's only partly blocked", async () => {
+  const ref = await refOf("maps-website");
+  const block = command("block", ref);
+  await send(block);
+  const good = (await keyNamed("maps-website")).annotations;
+  const text = (value) => Buffer.from(value).toString("base64url");
+  // "0", "false" and "" would all have counted as "no restrictions" and opened the key.
+  for (const saved of [undefined, "", "%%%", text("0"), text("false"), text('""'), text("[]"), text('{"apiTargets":[{"serv'), `${good[ANNOTATIONS.saved]}A`, encodeSaved(BLOCKED_RESTRICTIONS)]) {
+    const { [ANNOTATIONS.saved]: _, ...rest } = good;
+    await edit("maps-website", { annotations: saved === undefined ? rest : { ...rest, [ANNOTATIONS.saved]: saved } });
+    assert.equal((await heartbeatOf("maps-website")).blocked.saved, false, String(saved));
+    const before = await onKey("maps-website");
+    assert.equal((await send(command("restore", ref, block.incidentId))).reason, "no-saved-restrictions", String(saved));
+    assert.deepEqual(await onKey("maps-website"), before, "nothing changed");
+  }
+  assert.equal(await callApi("maps-website", "maps-backend.googleapis.com"), 403);
+
+  // Half of the block is gone. The saved copy stays, for a person to decide.
+  await edit("maps-website", { annotations: good, restrictions: { apiTargets: BLOCKED_RESTRICTIONS.apiTargets } });
+  assert.equal((await send(command("restore", ref, block.incidentId))).reason, "changed-but-off");
+  assert.equal((await keyNamed("maps-website")).annotations[ANNOTATIONS.saved], good[ANNOTATIONS.saved]);
+  await edit("maps-website", { restrictions: BLOCKED_RESTRICTIONS });
+  assert.equal((await send(command("restore", ref, block.incidentId))).ok, true);
+  assert.equal((await keyNamed("maps-website")).restrictions, undefined, "it had none");
+});
+
+test("what counts as saved, as a block, and as off", () => {
+  assert.deepEqual(readSaved(encodeSaved(undefined)), { restrictions: undefined });
+  assert.deepEqual(readSaved(encodeSaved({})), { restrictions: undefined });
+  assert.deepEqual(readSaved(encodeSaved(theirs)), { restrictions: theirs });
+  for (const r of BLOCK_FALLBACKS) assert.ok(isBlockRestriction(r) && isOff(r));
+  for (const r of [undefined, {}, theirs, { serverKeyRestrictions: { allowedIps: ["192.0.2.1/32", "203.0.113.7"] } }, { apiTargets: [{ service: "apikeys.googleapis.com" }, { service: "places.googleapis.com" }] }]) assert.ok(!isOff(r), JSON.stringify(r));
+});
+
+test("a number is checked against the key right before the change: another run may have used a newer one meanwhile", async () => {
+  const ref = await refOf("gemini-backend");
+  const older = command("block", ref);
+  const newer = command("block", ref);
+  const provider = createGcpProvider(deps().config);
+  const listed = (await provider.listKeys()).find((k) => k.displayName === "gemini-backend");
+  await send(newer);
+  await send(command("restore", ref, newer.incidentId));
+  const before = await onKey("gemini-backend");
+  assert.deepEqual(await provider.block(listed, { incidentId: older.incidentId, commandId: older.id, seq: older.seq }), { refused: "replayed" });
+  assert.deepEqual(await provider.restore(listed, { incidentId: newer.incidentId, seq: older.seq }), { ok: false, reason: "replayed" });
+  assert.deepEqual(await onKey("gemini-backend"), before);
 });

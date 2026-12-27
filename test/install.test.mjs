@@ -91,3 +91,16 @@ test("on-prem with a key, and a workload identity setup missing its pieces is re
   assert.ok(calls.some((c) => c.startsWith("iam service-accounts keys create")));
   assert.throws(() => runInstall([...ARGS, "--target", "onprem", "--credentials", "wif"]), /--wif-provider/);
 });
+
+test("uninstall names the keys that stay blocked, and says so when it couldn't check", () => {
+  const run = (list) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "keyll-uninstall-"));
+    fs.writeFileSync(path.join(dir, "gcloud"), `#!/usr/bin/env bash\nif [[ "$*" == "services api-keys list"* ]]; then ${list}; fi\n`, { mode: 0o755 });
+    return execFileSync("bash", [path.join(here, "..", "uninstall.sh"), "--project", "my-app-prod", "--yes"], { env: { ...process.env, PATH: `${dir}:${process.env.PATH}` }, input: "", encoding: "utf8" });
+  };
+  const blocked = run(`printf "maps-website\\tkeyll.cloud/incident=x\\nother\\t\\n"`);
+  assert.match(blocked, /still blocked by Keyll and will stay blocked after uninstalling:\n  maps-website\n\n/);
+  assert.doesNotMatch(blocked, /Couldn't list/);
+  assert.match(run("exit 1"), /Couldn't list this project's API keys/);
+  assert.doesNotMatch(run("true"), /blocked by Keyll/);
+});

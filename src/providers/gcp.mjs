@@ -12,6 +12,8 @@
  * Blocking replaces a key's restrictions with BLOCKED_RESTRICTIONS and saves the old ones in the key's own
  * annotations, with the incident and command that blocked it. Restoring writes them back, only for that
  * incident. The saved copy never leaves your project, so Keyll can't choose what a key gets restored to.
+ * Where the state is unclear, neither happens: a key that has the block without its record isn't blocked again (that
+ * would save the block as the original), and one whose saved copy can't be read stays as it is.
  * Nothing is stored anywhere else: the Google Cloud watcher keeps no local state.
  */
 import fs from "node:fs";
@@ -34,7 +36,12 @@ export const BLOCKED_RESTRICTIONS = {
   apiTargets: [{ service: "apikeys.googleapis.com", methods: ["KeyllBlockedThisKey"] }],
 };
 export const BLOCK_FALLBACKS = [BLOCKED_RESTRICTIONS, { serverKeyRestrictions: { allowedIps: ["192.0.2.1/32"] }, apiTargets: [{ service: "apikeys.googleapis.com" }] }];
-export const isBlockRestriction = (r) => BLOCK_FALLBACKS.some((b) => sameRestrictions(r, b));
+const onlyBlockedIp = (r) => !!r?.serverKeyRestrictions?.allowedIps?.length && r.serverKeyRestrictions.allowedIps.every((ip) => ip.replace(/\/32$/, "") === "192.0.2.1");
+const onlyKeysApi = (r) => !!r?.apiTargets?.length && r.apiTargets.every((t) => t.service === "apikeys.googleapis.com");
+/** The restrictions of a block, whichever form Google accepted. */
+export const isBlockRestriction = (r) => onlyBlockedIp(r) && onlyKeysApi(r);
+/** Off, because of a block or of what a person left of one: either half rejects every real request. */
+export const isOff = (r) => onlyBlockedIp(r) || onlyKeysApi(r);
 
 export const ANNOTATIONS = {
   incident: "keyll.cloud/incident",
@@ -47,6 +54,12 @@ export const ANNOTATIONS = {
 
 /** Cloud Monitoring labels API key traffic with credential_id "apikey:<uid>", where uid is the Key resource's uid field. */
 export const credentialIdFor = (key) => `apikey:${key.uid}`;
+
+/**
+ * The number of the last command that changed the key. Checked again right before each change, because another run may have
+ * changed the key since this one listed it, such as the job of a watcher that was replaced by this one.
+ */
+const seqOf = (raw) => Number(raw.annotations?.[ANNOTATIONS.seq]) || 0;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const HOUR = 3_600_000;
@@ -133,7 +146,10 @@ export function createGcpProvider(config) {
   async function block(key, { incidentId, commandId, seq, now = new Date() }) {
     const raw = await getKey(key.name);
     const annotations = { ...(raw.annotations || {}) };
-    if (annotations[ANNOTATIONS.incident]) return { alreadyBlocked: true, incidentId: annotations[ANNOTATIONS.incident] };
+    if (seq <= seqOf(raw)) return { refused: "replayed" };
+    if (isOff(raw.restrictions)) return annotations[ANNOTATIONS.incident] ? { alreadyBlocked: true, incidentId: annotations[ANNOTATIONS.incident] } : { refused: "original-unknown" };
+    // A marker on a key that isn't off is an old one: a person changed the key after that block. What they set is what a
+    // restore has to put back now, so it replaces the old copy.
     Object.assign(annotations, {
       [ANNOTATIONS.incident]: incidentId,
       [ANNOTATIONS.command]: commandId,
@@ -164,17 +180,23 @@ export function createGcpProvider(config) {
   async function restore(key, { incidentId, seq, now = new Date() }) {
     const raw = await getKey(key.name);
     const annotations = { ...(raw.annotations || {}) };
+    if (seq <= seqOf(raw)) return { ok: false, reason: "replayed" };
     if (annotations[ANNOTATIONS.incident] !== incidentId) return { ok: false, reason: "not-blocked-by-this-incident" };
-    const saved = decodeSaved(annotations[ANNOTATIONS.saved]);
+    const saved = readSaved(annotations[ANNOTATIONS.saved]);
+    const changed = !isOff(raw.restrictions);
+    // Someone changed part of the block and left the rest, so the key is still off. Nobody can tell what they wanted.
+    if (!changed && !isBlockRestriction(raw.restrictions)) return { ok: false, reason: "changed-but-off" };
+    // Clearing the restrictions instead would open the key to everything.
+    if (!changed && !saved) return { ok: false, reason: "no-saved-restrictions" };
     for (const name of [ANNOTATIONS.incident, ANNOTATIONS.command, ANNOTATIONS.blockedAt, ANNOTATIONS.saved]) delete annotations[name];
     annotations[ANNOTATIONS.seq] = String(seq);
-    if (!isBlockRestriction(raw.restrictions)) {
+    if (changed) {
       // Someone changed the key by hand after it was blocked. Keep their change and just drop the marker.
       await patchKey(raw, { restrictions: raw.restrictions, annotations });
       return { ok: true, restoredAt: now.toISOString(), note: "changed-outside-keyll" };
     }
-    const updated = await patchKey(raw, { restrictions: saved, annotations });
-    if (!sameRestrictions(updated.restrictions, saved)) throw new Error("Key update returned, but the saved restrictions weren't applied");
+    const updated = await patchKey(raw, { restrictions: saved.restrictions, annotations });
+    if (!sameRestrictions(updated.restrictions, saved.restrictions)) throw new Error("Key update returned, but the saved restrictions weren't applied");
     return { ok: true, restoredAt: now.toISOString() };
   }
 
@@ -282,7 +304,8 @@ export function createGcpProvider(config) {
   return {
     id: "gcp",
     unit: "requests",
-    capabilities: { block: "restrictions", restore: true },
+    // replacesOldMarker: a key that a person changed after a block can be blocked again, although the marker is still there.
+    capabilities: { block: "restrictions", restore: true, replacesOldMarker: true },
     scopeId: projectId,
     listKeys,
     read,
@@ -318,10 +341,14 @@ export function normalizeKey(raw) {
       apiTargets: (r.apiTargets || []).map((t) => t.service).filter(Boolean),
       kind: r.browserKeyRestrictions ? "browser" : r.serverKeyRestrictions ? "server" : r.androidKeyRestrictions ? "android" : r.iosKeyRestrictions ? "ios" : "none",
       unrestricted: !r.apiTargets?.length,
+      off: isOff(r),
     },
-    blocked: annotations[ANNOTATIONS.incident] ? { incidentId: annotations[ANNOTATIONS.incident], blockedAt: annotations[ANNOTATIONS.blockedAt] || null } : null,
+    // saved: whether a restore can read the original restrictions. Never what they are.
+    blocked: annotations[ANNOTATIONS.incident]
+      ? { incidentId: annotations[ANNOTATIONS.incident], blockedAt: annotations[ANNOTATIONS.blockedAt] || null, saved: !!readSaved(annotations[ANNOTATIONS.saved]) }
+      : null,
     lastBlockedAt: annotations[ANNOTATIONS.lastBlockedAt] || null,
-    seq: Number(annotations[ANNOTATIONS.seq]) || 0,
+    seq: seqOf(raw),
   };
 }
 
@@ -329,9 +356,19 @@ export function encodeSaved(restrictions) {
   return Buffer.from(JSON.stringify(restrictions || null), "utf8").toString("base64url");
 }
 
-export function decodeSaved(value) {
-  if (!value) throw new Error("This key has no saved restrictions to restore");
-  return JSON.parse(Buffer.from(value, "base64url").toString("utf8")) || undefined;
+/**
+ * What encodeSaved() saved, as { restrictions }, where undefined means that the key had none. Null when the copy is
+ * missing, isn't exactly something encodeSaved() writes, or is itself a block: then nobody knows the original.
+ */
+export function readSaved(value) {
+  let saved;
+  try {
+    saved = JSON.parse(Buffer.from(value, "base64url").toString("utf8"));
+  } catch {
+    return null;
+  }
+  if (typeof saved !== "object" || Array.isArray(saved) || encodeSaved(saved) !== value || isOff(saved)) return null;
+  return { restrictions: saved && Object.keys(saved).length ? saved : undefined };
 }
 
 function sameAnnotations(a, b) {
