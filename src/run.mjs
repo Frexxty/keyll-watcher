@@ -8,6 +8,7 @@
  *   4. Read what Keyll asked for, within the watcher's own limits, and send the raw numbers.
  *   5. Run any commands that came back.
  *
+ * If the keys can't be listed, the run ends after step 2 too: the heartbeat says so, and commands wait for the next run.
  * If Keyll can't be reached, the run ends after step 2. The watcher never blocks a key on its own: it has no
  * way to decide that. Keyll notices the missing heartbeats and tells you.
  *
@@ -107,8 +108,12 @@ export async function runOnce({ config, provider, keyll, trusted, now = Date.now
     return summary;
   }
 
+  if (!listed) {
+    // Without the list every key would look deleted ("unknown-key"). Keyll sends the commands again on the next run.
+    if (response?.commands?.length) log("WARNING", "commands wait until the keys can be listed", { commands: response.commands.length });
+    return summary;
+  }
   await runCommands(response?.commands || [], keys, { config, provider, keyll, trusted, now }, summary);
-  if (!listed) return summary;
 
   const requests = capRequests(response?.requests, now);
   let readings = { errors: [] };

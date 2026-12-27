@@ -1,14 +1,17 @@
 /**
  * A local stand-in for the parts of Resend's API the watcher uses, matching how the real one behaves:
  *
- *   GET    /api-keys          list keys: id, name, created_at, last_used_at (full-access keys only)
+ *   GET    /api-keys          list keys, newest first: id, name, created_at, last_used_at (full-access keys only).
+ *                             limit 1 to 100, and after, which only counts together with limit. Without a limit it
+ *                             returns the first 100, like the real one from 9 March 2027.
  *   DELETE /api-keys/{id}     delete a key. Resend has no disable, and a deleted key can't come back.
  *   GET    /logs, /logs/{id}  every API request, newest first. Entries don't say which key made them;
  *                             a key's last_used_at equals the created_at of its latest request.
  *   POST   /emails, /emails/batch   send with any key; a deleted key gets 401
  *
  * Test controls under /_emulator: reset, list keys with their tokens, and a sender that sends N emails a
- * minute with one key.
+ * minute with one key. For the key list: key-count makes the account hold exactly N keys, key-pages sets what the
+ * coming list requests get instead of their page, and keep-deleted makes deletes answer 200 and do nothing.
  */
 import { randomBytes, randomUUID } from "node:crypto";
 import http from "node:http";
@@ -25,17 +28,19 @@ function stamp() {
   return `${d.toISOString().slice(0, 19).replace("T", " ")}.${String(micros % 1_000_000).padStart(6, "0")}+00`;
 }
 
-const state = { keys: [], logs: [], senders: new Map() };
+const state = { keys: [], logs: [], senders: new Map(), admin: null, pages: [], then: null, listed: [], keepDeleted: false };
+
+const make = (name, permission) => ({
+  id: randomUUID(),
+  name,
+  permission,
+  token: `re_${randomBytes(16).toString("base64url")}`,
+  created_at: stamp(),
+  last_used_at: null,
+});
 
 function reset() {
-  const make = (name, permission) => ({
-    id: randomUUID(),
-    name,
-    permission,
-    token: `re_${randomBytes(16).toString("base64url")}`,
-    created_at: stamp(),
-    last_used_at: null,
-  });
+  Object.assign(state, { admin: null, pages: [], then: null, listed: [], keepDeleted: false });
   state.keys = [
     make("keyll-watcher", "full_access"),
     make("production-app", "sending_access"),
@@ -89,6 +94,24 @@ const server = http.createServer(async (req, res) => {
         return send(res, 200, { ok: true });
       }
       if (path === "/_emulator/keys") return send(res, 200, { keys: state.keys });
+      if (path === "/_emulator/key-count" && req.method === "POST") {
+        const { count } = await readJson(req);
+        // The oldest key is the watcher's, so it's on the last page. With no keys at all its token still works.
+        state.admin = state.keys[0];
+        state.keys = Array.from({ length: count }, (_, i) => (i ? make(`app-${i}`, "sending_access") : state.admin));
+        return send(res, 200, { ok: true });
+      }
+      if (path === "/_emulator/key-pages" && req.method === "POST") {
+        // One entry per coming request: null for the real page, or { status, body }. `then` answers all after those.
+        const { pages = [], then = null } = await readJson(req);
+        Object.assign(state, { pages, then, listed: [] });
+        return send(res, 200, { ok: true });
+      }
+      if (path === "/_emulator/listed") return send(res, 200, { requests: state.listed });
+      if (path === "/_emulator/keep-deleted" && req.method === "POST") {
+        state.keepDeleted = true;
+        return send(res, 200, { ok: true });
+      }
       if (path === "/_emulator/sender" && req.method === "POST") {
         const input = await readJson(req);
         const existing = state.senders.get(input.key);
@@ -112,7 +135,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     const token = (req.headers.authorization || "").replace(/^Bearer\s+/i, "");
-    const key = state.keys.find((k) => k.token === token);
+    const key = state.keys.find((k) => k.token === token) || (state.admin?.token === token && !state.keys.length ? state.admin : undefined);
     const ua = req.headers["user-agent"] || "";
 
     if (req.method === "POST" && path === "/emails") {
@@ -132,15 +155,28 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "GET" && path === "/api-keys") {
+      const query = Object.fromEntries(url.searchParams);
+      state.listed.push(query);
+      const other = state.pages.length ? state.pages.shift() : state.then;
+      if (other) {
+        record(key, "GET", "/api-keys", other.status, ua);
+        res.setHeader("Retry-After", "0");
+        return send(res, other.status, other.body ?? { statusCode: other.status, name: "application_error", message: "Something went wrong" });
+      }
+      const limit = query.limit === undefined ? 100 : Number(query.limit);
+      if (!Number.isInteger(limit) || limit < 1 || limit > 100) return send(res, 422, { statusCode: 422, name: "validation_error", message: "The limit must be between 1 and 100" });
       record(key, "GET", "/api-keys", 200, ua);
-      return send(res, 200, { object: "list", has_more: false, data: state.keys.map(({ id, name, created_at, last_used_at }) => ({ id, name, created_at, last_used_at })) });
+      const all = [...state.keys].reverse();
+      const start = query.limit !== undefined && query.after ? all.findIndex((k) => k.id === query.after) + 1 : 0;
+      const data = all.slice(start, start + limit).map(({ id, name, created_at, last_used_at }) => ({ id, name, created_at, last_used_at }));
+      return send(res, 200, { object: "list", has_more: start + limit < all.length, data });
     }
     const del = /^\/api-keys\/([^/]+)$/.exec(path);
     if (req.method === "DELETE" && del) {
       const i = state.keys.findIndex((k) => k.id === del[1]);
       record(key, "DELETE", path, i >= 0 ? 200 : 404, ua);
       if (i < 0) return send(res, 404, { statusCode: 404, name: "not_found", message: "API key not found" });
-      state.keys.splice(i, 1);
+      if (!state.keepDeleted) state.keys.splice(i, 1);
       return send(res, 200, {});
     }
     if (req.method === "GET" && path === "/logs") {

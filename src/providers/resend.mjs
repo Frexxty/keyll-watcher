@@ -3,7 +3,7 @@
  * admin scope.
  *
  * Calls it makes, and nothing else:
- *   GET    /api-keys              keys: id, name, created_at, last_used_at
+ *   GET    /api-keys              keys: id, name, created_at, last_used_at, 100 at a time until the last page
  *   GET    /logs, /logs/{id}      the request log, from where the last readings stopped (Keyll says where)
  *   DELETE /api-keys/{id}         only with KEYLL_ALLOW_DELETE=true: Resend can't disable a key, and a deleted
  *                                 key can't come back
@@ -13,7 +13,7 @@
  * works out which key sent what. The log also holds email contents and recipients: the watcher reads them only
  * to count the emails in a batch, and never keeps or sends them.
  */
-import { requestJson } from "../http.mjs";
+import { HttpError, requestJson } from "../http.mjs";
 import { blockMarker, createLedger, ledgerRails, recordBlock } from "../ledger.mjs";
 import { pacer } from "./common.mjs";
 
@@ -21,6 +21,10 @@ const USER_AGENT = "keyll-watcher";
 const SEND_ENDPOINTS = new Set(["/emails", "/emails/batch"]);
 /** The most log pages read in one run. */
 const MAX_PAGES = 20;
+/** Resend's largest page. Without a limit it stops at 100 keys from 9 March 2027, and ignores the cursor. */
+const KEYS_PER_PAGE = 100;
+/** 5,000 keys, the most Keyll takes from one watcher. */
+const MAX_KEY_PAGES = 50;
 
 /** Resend's timestamps: "2026-10-14 17:52:47.482621+00". */
 function isoOf(value) {
@@ -42,9 +46,31 @@ export function createResendProvider(config) {
     return requestJson(`${base}${pathname}`, { ...options, retries: 4, headers: { Authorization: `Bearer ${config.resendApiKey}`, "User-Agent": USER_AGENT } });
   }
 
+  /**
+   * Every key, or an error. Never part of the list: a key that's missing from it counts as deleted. A page that can't be
+   * the whole answer is worded like a failed request, which Keyll already reads as "don't know".
+   */
+  async function allKeys() {
+    const found = new Map();
+    const incomplete = (why) => new HttpError(`GET ${base}/api-keys returned 200, but the key list is incomplete: ${why}`, 200, null);
+    let cursor = "";
+    for (let page = 0; page < MAX_KEY_PAGES; page++) {
+      const data = await resend(`/api-keys?limit=${KEYS_PER_PAGE}${cursor ? `&after=${encodeURIComponent(cursor)}` : ""}`);
+      const items = data?.data;
+      if (!Array.isArray(items) || items.some((k) => !k?.id)) throw incomplete("a page has no readable list of keys");
+      const before = found.size;
+      for (const k of items) found.set(k.id, k);
+      // Should has_more ever be missing, a full page may not be the last one.
+      if (!(data.has_more ?? items.length >= KEYS_PER_PAGE)) return [...found.values()];
+      if (found.size === before) throw incomplete("Resend says there are more keys, but the next page has no new ones");
+      cursor = items[items.length - 1].id;
+    }
+    throw incomplete(`there are more than ${MAX_KEY_PAGES * KEYS_PER_PAGE} keys`);
+  }
+
   async function listKeys() {
     const st = ledger.load();
-    lastRaw = (await resend("/api-keys"))?.data || [];
+    lastRaw = await allKeys();
     return lastRaw.map((k) => ({
       keyId: k.id,
       uid: k.id,
@@ -127,8 +153,8 @@ export function createResendProvider(config) {
     recordBlock(st, key.uid, { incidentId, commandId }, now);
     ledger.save(st);
     await resend(`/api-keys/${encodeURIComponent(key.uid)}`, { method: "DELETE" });
-    const remaining = (await resend("/api-keys"))?.data || [];
-    if (remaining.some((k) => k.id === key.uid)) throw new Error("Resend accepted the delete, but the key is still listed");
+    // Every page: a key that isn't on the first one may still be there.
+    if ((await allKeys()).some((k) => k.id === key.uid)) throw new Error("Resend accepted the delete, but the key is still listed");
     return { blockedAt: now.toISOString(), method: "deleted" };
   }
 

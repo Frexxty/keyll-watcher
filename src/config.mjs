@@ -6,7 +6,7 @@
  */
 import fs from "node:fs";
 
-export const VERSION = "0.2.1";
+export const VERSION = "0.2.2";
 export const PROTOCOL = 2;
 
 export const PROVIDERS = ["gcp", "resend", "anthropic", "openai", "openrouter"];
