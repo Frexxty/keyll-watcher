@@ -7,13 +7,13 @@
 set -euo pipefail
 
 PROJECT="" REGION="us-central1" TARGET="cloud-run" YES=0
-JOB="keyll-watcher" SA_NAME="keyll-watcher" SCHED_SA_NAME="keyll-scheduler" ROLE_ID="keyllWatcher" SECRET="keyll-watcher-token" SCHEDULE_NAME="keyll-watcher-every-minute"
+SERVICE="keyll-watcher" JOB="keyll-watcher" SA_NAME="keyll-watcher" SCHED_SA_NAME="keyll-scheduler" ROLE_ID="keyllWatcher" SECRET="keyll-watcher-token" SCHEDULE_NAME="keyll-watcher-every-minute" CHECK_NAME="keyll-watcher-check"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --project) PROJECT="$2"; shift 2 ;;
     --region) REGION="$2"; shift 2 ;;
     --role-id) ROLE_ID="$2"; shift 2 ;;
-    --target) TARGET="$2"; shift 2 ;; # the same cleanup works for both; on-prem simply has no job, schedule or secret
+    --target) TARGET="$2"; shift 2 ;; # the same cleanup works for both; on-prem simply has no service, schedule or secret
     --yes|-y) YES=1; shift ;;
     *) echo "Unknown option $1" >&2; exit 1 ;;
   esac
@@ -35,14 +35,14 @@ if [[ -n "$BLOCKED" ]]; then
   echo
 fi
 
-echo "This removes the scheduler job, the Cloud Run job $JOB, the secret $SECRET, the service accounts"
+echo "This removes the scheduler job, the Cloud Run service $SERVICE (or the job of an older version), the secret $SECRET, the service accounts"
 echo "$SA_NAME and $SCHED_SA_NAME, and the custom role $ROLE_ID from $PROJECT."
 if [[ $YES -eq 0 ]]; then
   read -r -p "Go ahead? [y/N] " answer
   [[ "$answer" =~ ^[Yy] ]] || { echo "Nothing changed."; exit 0; }
 fi
 
-ERR="$(mktemp)" FAILED=0 JOB_MISSING=0
+ERR="$(mktemp)" FAILED=0 MISSING=0
 trap 'rm -f "$ERR"' EXIT
 
 # remove <what> <command>: says what happened. Something that was never there, or whose API was never on, is fine.
@@ -64,7 +64,10 @@ remove() {
 
 echo
 remove "schedule $SCHEDULE_NAME" gcloud scheduler jobs delete "$SCHEDULE_NAME" --location "$REGION" "${G[@]}" || true
-remove "Cloud Run job $JOB" gcloud run jobs delete "$JOB" --region "$REGION" "${G[@]}" || JOB_MISSING=1
+# Only there if a move from a job was cut off.
+gcloud scheduler jobs delete "$CHECK_NAME" --location "$REGION" "${G[@]}" >/dev/null 2>&1 || true
+remove "Cloud Run service $SERVICE" gcloud run services delete "$SERVICE" --region "$REGION" "${G[@]}" || MISSING=$((MISSING + 1))
+remove "Cloud Run job $JOB, from before version 0.3" gcloud run jobs delete "$JOB" --region "$REGION" "${G[@]}" || MISSING=$((MISSING + 1))
 remove "secret $SECRET" gcloud secrets delete "$SECRET" "${G[@]}" || true
 remove "the role on the project" gcloud projects remove-iam-policy-binding "$PROJECT" --member "serviceAccount:$SA" --role "projects/${PROJECT}/roles/${ROLE_ID}" --condition None --quiet || true
 # Deleting the service account also invalidates any key or federated access granted for on-prem watchers.
@@ -73,9 +76,9 @@ remove "service account $SCHED_SA_NAME" gcloud iam service-accounts delete "$SCH
 remove "custom role $ROLE_ID" gcloud iam roles delete "$ROLE_ID" "${G[@]}" || true
 echo
 
-if [[ $JOB_MISSING -eq 1 && "$TARGET" != "onprem" ]]; then
-  echo "There was no Cloud Run job in $REGION. If you installed it in another region, the job and its schedule are still"
-  echo "there. Run this again with that --region."
+if [[ $MISSING -eq 2 && "$TARGET" != "onprem" ]]; then
+  echo "There was no watcher on Cloud Run in $REGION. If you installed it in another region, it and its schedule are"
+  echo "still there. Run this again with that --region."
   echo
 fi
 if [[ $FAILED -eq 1 ]]; then

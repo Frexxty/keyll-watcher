@@ -1,3 +1,32 @@
+# Upgrading
+
+## From 0.3 to 0.4
+
+On your own server: `git pull`, then start the container again with `up -d --build`. Your settings and the ledger stay.
+
+On Google Cloud, `install.sh` writes the settings anew and starts in dry run. Add `--mode enforce` if blocking was on, and set your never-block list again. The changes below hardly matter there, because a Google Cloud key carries the record of its own block, so you can also wait for the next version.
+
+- **New providers, in beta:** Amazon Bedrock, ElevenLabs and xAI.
+- **Lost answers.** When a provider's answer to a block got lost, earlier versions forgot the block although the key could be off, and Keyll couldn't restore it. The watcher now looks at the key again and keeps its record.
+- **Restores are stricter.** A key that worked again after a block and was switched off later by somebody else stays off.
+
+## From 0.2 to 0.3 on Google Cloud
+
+Before 0.3 the watcher ran as a Cloud Run job. Google bills a job for at least a minute each time, so one run a minute cost about $45 a month. From 0.3 it's a private Cloud Run service, billed for the seconds it works: $0 to $3 a month. It has the same service account and rights.
+
+In your copy of this repository, signed in as an owner of the project:
+
+```bash
+git pull
+./install.sh --project my-app-prod --region us-central1 --move
+```
+
+It keeps the token, the mode (also `enforce`), the never-block list and your other limits. It shows its plan and asks first. It first waits until Cloud Scheduler can call the service, up to 15 minutes, while the job keeps running. After that nothing watches your keys for one or two minutes. The job is only removed once the service has finished a run that worked. If none does within three minutes, the job gets its schedule back.
+
+Commands you saved change from `gcloud run jobs update keyll-watcher` to `gcloud run services update keyll-watcher`. After a new token, the service also needs a new version, because it reads the token when it starts. The watcher's page in Keyll shows the right commands.
+
+Watchers on your own server and for other providers have nothing to do.
+
 # Upgrading from version 0.1
 
 Version 0.2 changes what the watcher does. In 0.1 the watcher decided by itself when a key looked abused and when to block it. From 0.2, Keyll's servers make those decisions, and the watcher only collects usage numbers and carries out the block and restore commands Keyll signs, within the local limits you set.
@@ -15,7 +44,7 @@ Watchers on 0.1 keep working for now. The Keyll dashboard marks them "Upgrade re
 
 ## How to upgrade
 
-**Google Cloud (Cloud Run).** Pull the new version and run the install again with your workspace ID; it updates the job in place:
+**Google Cloud (Cloud Run).** Pull the new version and run the install again with your workspace ID; it replaces the job with a service:
 
 ```bash
 ./install.sh --project my-app-prod --region us-central1 \

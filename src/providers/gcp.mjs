@@ -170,6 +170,11 @@ export function createGcpProvider(config) {
         if (error.status !== 400) break;
       }
     }
+    // The answer got lost. The key carries the record of its own block, so it says whether this one went through.
+    if (lastError.maybeApplied) {
+      const after = await getKey(key.name).catch(() => null);
+      if (after?.annotations?.[ANNOTATIONS.incident] === incidentId && isOff(after.restrictions)) return { blockedAt: now.toISOString(), method: "restrictions", note: "answer-lost" };
+    }
     throw lastError;
   }
 

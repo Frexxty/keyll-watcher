@@ -14,7 +14,7 @@
  * to count the emails in a batch, and never keeps or sends them.
  */
 import { HttpError, requestJson } from "../http.mjs";
-import { blockMarker, createLedger, ledgerRails, recordBlock } from "../ledger.mjs";
+import { blockMarker, createLedger, ledgerRails, settleRecords, switchOff } from "../ledger.mjs";
 import { pacer } from "./common.mjs";
 
 const USER_AGENT = "keyll-watcher";
@@ -69,8 +69,9 @@ export function createResendProvider(config) {
   }
 
   async function listKeys() {
-    const st = ledger.load();
     lastRaw = await allKeys();
+    // A key that's still listed wasn't deleted.
+    const st = settleRecords(ledger, new Map(lastRaw.map((k) => [k.id, false])));
     return lastRaw.map((k) => ({
       keyId: k.id,
       uid: k.id,
@@ -149,13 +150,18 @@ export function createResendProvider(config) {
   async function block(key, { incidentId, commandId, now = new Date() }) {
     if (!config.allowDelete) return { refused: "destructive-not-allowed" };
     if (key.self || key.uid === selfKeyId) return { refused: "watcher-key" };
-    const st = ledger.load();
-    recordBlock(st, key.uid, { incidentId, commandId }, now);
-    ledger.save(st);
-    await resend(`/api-keys/${encodeURIComponent(key.uid)}`, { method: "DELETE" });
-    // Every page: a key that isn't on the first one may still be there.
-    if ((await allKeys()).some((k) => k.id === key.uid)) throw new Error("Resend accepted the delete, but the key is still listed");
-    return { blockedAt: now.toISOString(), method: "deleted" };
+    const { note } = await switchOff({
+      ledger,
+      uid: key.uid,
+      entry: { incidentId, commandId },
+      now,
+      change: async () => void (await resend(`/api-keys/${encodeURIComponent(key.uid)}`, { method: "DELETE" })),
+      // Every page: a key that isn't on the first one may still be there.
+      isOff: async () => !(await allKeys()).some((k) => k.id === key.uid),
+      waitMs: config.lookAgainMs,
+      notYet: "Resend accepted the delete, but the key is still listed",
+    });
+    return { blockedAt: now.toISOString(), method: "deleted", note };
   }
 
   async function restore() {

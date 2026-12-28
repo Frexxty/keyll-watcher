@@ -6,10 +6,13 @@
  */
 import fs from "node:fs";
 
-export const VERSION = "0.2.3";
+export const VERSION = "0.4.0";
 export const PROTOCOL = 2;
 
-export const PROVIDERS = ["gcp", "resend", "anthropic", "openai", "openrouter"];
+export const PROVIDERS = ["gcp", "resend", "anthropic", "openai", "openrouter", "elevenlabs", "xai", "bedrock"];
+
+/** Where this runs, for the commands Keyll shows. Cloud Run sets these names itself. */
+export const runtimeOf = (env = process.env) => (env.CLOUD_RUN_JOB ? "cloud-run-job" : env.K_SERVICE ? "cloud-run-service" : "other");
 
 /** Settings earlier watcher versions read. They no longer do anything. */
 const RETIRED = [
@@ -104,10 +107,24 @@ export function loadConfig(env = process.env) {
     resendApiKey: provider === "resend" ? secret(env, "RESEND_API_KEY") : "",
     anthropicAdminKey: provider === "anthropic" ? secret(env, "ANTHROPIC_ADMIN_KEY") : "",
     openaiAdminKey: provider === "openai" ? secret(env, "OPENAI_ADMIN_KEY") : "",
+    elevenlabsAdminKey: provider === "elevenlabs" ? secret(env, "ELEVENLABS_ADMIN_KEY") : "",
     openrouterManagementKey: provider === "openrouter" ? secret(env, "OPENROUTER_MANAGEMENT_KEY") : "",
+    xaiManagementKey: provider === "xai" ? secret(env, "XAI_MANAGEMENT_KEY") : "",
+    // Only for a management key of a whole organization. A team's own key says which team it's for.
+    xaiTeamId: env.XAI_TEAM_ID || "",
+    aws: {
+      regions: provider === "bedrock" ? list(env.BEDROCK_REGIONS) : [],
+      credentials: {
+        accessKeyId: provider === "bedrock" ? secret(env, "AWS_ACCESS_KEY_ID") : "",
+        secretAccessKey: provider === "bedrock" ? secret(env, "AWS_SECRET_ACCESS_KEY") : "",
+        sessionToken: provider === "bedrock" ? secret(env, "AWS_SESSION_TOKEN") : "",
+      },
+    },
 
     // Milliseconds between calls to a provider's API. Unset: each provider's own default.
     requestGapMs: env.KEYLL_REQUEST_GAP_MS ? num(env, "KEYLL_REQUEST_GAP_MS", 0, { min: 0, max: 10_000 }) : null,
+    // Milliseconds between two looks at a key whose change got no clear answer. See src/ledger.mjs.
+    lookAgainMs: env.KEYLL_REQUEST_GAP_MS === "0" ? 10 : 2000,
     endpoints: {
       monitoring: (env.KEYLL_GCP_MONITORING_URL || "https://monitoring.googleapis.com").replace(/\/+$/, ""),
       apikeys: (env.KEYLL_GCP_APIKEYS_URL || "https://apikeys.googleapis.com").replace(/\/+$/, ""),
@@ -115,13 +132,24 @@ export function loadConfig(env = process.env) {
       resend: (env.KEYLL_RESEND_API_URL || "https://api.resend.com").replace(/\/+$/, ""),
       anthropic: (env.KEYLL_ANTHROPIC_API_URL || "https://api.anthropic.com").replace(/\/+$/, ""),
       openai: (env.KEYLL_OPENAI_API_URL || "https://api.openai.com").replace(/\/+$/, ""),
+      elevenlabs: (env.KEYLL_ELEVENLABS_API_URL || "https://api.elevenlabs.io").replace(/\/+$/, ""),
       openrouter: (env.KEYLL_OPENROUTER_API_URL || "https://openrouter.ai/api").replace(/\/+$/, ""),
+      xai: (env.KEYLL_XAI_API_URL || "https://management-api.x.ai").replace(/\/+$/, ""),
+      // Empty: AWS' own address for each service and region. Tests put an emulator here.
+      aws: (env.KEYLL_AWS_API_URL || "").replace(/\/+$/, ""),
     },
   };
   if (provider === "resend" && !config.resendApiKey) throw new Error("Set RESEND_API_KEY (or RESEND_API_KEY_FILE) to a full-access Resend API key");
   if (provider === "anthropic" && !config.anthropicAdminKey) throw new Error("Set ANTHROPIC_ADMIN_KEY (or ANTHROPIC_ADMIN_KEY_FILE) to a Claude Console Admin API key");
   if (provider === "openai" && !config.openaiAdminKey) throw new Error("Set OPENAI_ADMIN_KEY (or OPENAI_ADMIN_KEY_FILE) to an OpenAI Admin API key");
+  if (provider === "elevenlabs" && !config.elevenlabsAdminKey) throw new Error("Set ELEVENLABS_ADMIN_KEY (or ELEVENLABS_ADMIN_KEY_FILE) to an ElevenLabs API key made for the watcher");
   if (provider === "openrouter" && !config.openrouterManagementKey) throw new Error("Set OPENROUTER_MANAGEMENT_KEY (or OPENROUTER_MANAGEMENT_KEY_FILE) to an OpenRouter management key");
+  if (provider === "xai" && !config.xaiManagementKey) throw new Error("Set XAI_MANAGEMENT_KEY (or XAI_MANAGEMENT_KEY_FILE) to an xAI management key");
+  if (provider === "bedrock") {
+    const { regions, credentials } = config.aws;
+    if (!credentials.accessKeyId || !credentials.secretAccessKey) throw new Error("Set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY (or the same with _FILE) to an access key of the IAM user made for the watcher");
+    if (!regions.length || regions.some((r) => !/^[a-z]{2}(-[a-z]+)+-\d$/.test(r))) throw new Error("Set BEDROCK_REGIONS to the AWS regions you use Bedrock in, such as us-east-1,eu-west-1");
+  }
   return config;
 }
 

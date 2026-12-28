@@ -167,6 +167,6 @@ test("after a delete every page is read: a key that's still there, or a page tha
   // The first three pages are the listing at the start of the run.
   const unread = await run(() => pages({ pages: [null, null, null, null, { status: 200, body: {} }] }));
   assert.equal(unread.ok, false);
-  assert.match(unread.error, /^GET \S+ returned 200, but the key list is incomplete/, "the wording Keyll reads as not confirmed");
+  assert.match(unread.error, /^Key update returned, but the watcher couldn't read the key afterwards\. The watcher isn't sure/, "the wording Keyll reads as not confirmed");
   assert.equal((await run(() => {})).method, "deleted");
 });

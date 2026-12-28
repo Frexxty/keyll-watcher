@@ -1,8 +1,8 @@
 # Running the watcher outside Cloud Run
 
-The Google Cloud watcher runs anywhere Node 22+ or Docker runs: your own servers, another cloud, a Kubernetes cluster. It only needs outbound HTTPS to Google's APIs and to Keyll. Nothing needs to reach it. It also saves you Cloud Run's bill, about $45 a month: see [the watcher README](../README.md#install).
+The Google Cloud watcher runs anywhere Node 22+ or Docker runs: your own servers, another cloud, a Kubernetes cluster. It only needs outbound HTTPS to Google's APIs and to Keyll. Nothing needs to reach it.
 
-This page is about the Google Cloud watcher. The Anthropic, OpenAI and OpenRouter watchers always run on your own server, with `docker-compose.ai.yml`, and Resend with `docker-compose.resend.yml`. The dashboard's Connect page gives you their commands, and [the watcher README](../README.md) explains them.
+This page is about the Google Cloud watcher. The Anthropic, Amazon Bedrock, OpenAI, OpenRouter, ElevenLabs and xAI watchers always run on your own server, with `docker-compose.ai.yml`, and Resend with `docker-compose.resend.yml`. The dashboard's Connect page gives you their commands, and [the watcher README](../README.md) explains them.
 
 ## 1. Set up the Google side
 

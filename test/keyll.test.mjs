@@ -12,10 +12,15 @@ test("refuses anything shaped like a provider key, and lets redacted hints and n
     `sk-svcacct-${"x".repeat(60)}`,
     `sk-admin-${"y".repeat(60)}`,
     `sk-${"Z9".repeat(24)}`,
+    `sk_${"4c".repeat(24)}`,
+    `xai-${"aB3".repeat(27)}`,
+    `xai-token-${"aB3".repeat(27)}`,
+    `ABSK${"QmVk".repeat(24)}=`,
+    `bedrock-api-key-${"YmVk".repeat(24)}`,
     `re_${"r".repeat(30)}`,
   ];
   for (const k of keys) assert.throws(() => toKeyll({ note: k }), /API key string/, k.slice(0, 10));
-  for (const ok of ["sk-ant-api03-R2D...igAA", "sk-or-v1-0e6...1c96", "sk-production-backend-key", "claude-sonnet-4-5"]) assert.ok(!KEY_STRING.test(ok), ok);
+  for (const ok of ["sk-ant-api03-R2D...igAA", "sk-or-v1-0e6...1c96", "sk-production-backend-key", "xai-...oYZ4", "xai-production-backend-key-for-the-whole-team", "BedrockAPIKey-ab12", "bedrock-api-key-for-tests", "claude-sonnet-4-5"]) assert.ok(!KEY_STRING.test(ok), ok);
 });
 
 test("large readings are split by key, each part naming the keys it replaces", () => {

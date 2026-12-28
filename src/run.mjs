@@ -21,7 +21,7 @@
  *   lastSeq(key), blocksLastHour(keys), consumeSeq(key, seq)   replay protection and the blocks-per-hour rail
  *   isSelf(key)               the watcher's own credential, never blocked
  */
-import { PROTOCOL, VERSION, railsSummary } from "./config.mjs";
+import { PROTOCOL, VERSION, railsSummary, runtimeOf } from "./config.mjs";
 import { railsCheck } from "./rails.mjs";
 import { CommandRejected, verifyCommand } from "./signing.mjs";
 
@@ -92,6 +92,7 @@ export async function runOnce({ config, provider, keyll, trusted, now = Date.now
     response = await keyll.hello({
       protocol: PROTOCOL,
       version: VERSION,
+      runtime: runtimeOf(),
       provider: provider.id,
       unit: provider.unit,
       capabilities: provider.capabilities,
@@ -167,7 +168,7 @@ export async function runCommands(envelopes, keys, { config, provider, keyll, tr
           continue;
         }
         summary.executed++;
-        log("ALERT", "blocked key", { key: key.displayName || key.keyId, incidentId: command.incidentId, method: done.method });
+        log("ALERT", "blocked key", { key: key.displayName || key.keyId, incidentId: command.incidentId, method: done.method, note: done.note });
         await report(keyll, command.commandId, { ok: true, blockedAt: done.blockedAt, method: done.method });
       } else {
         const done = await provider.restore(key, { incidentId: command.incidentId, commandId: command.commandId, seq: command.seq, now: new Date(now) });

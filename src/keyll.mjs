@@ -12,7 +12,7 @@ import { requestJson } from "./http.mjs";
 
 /**
  * Google API keys (AIza…, AQ.…), Resend (re_…), Anthropic (sk-ant-…), OpenRouter (sk-or-…), OpenAI (sk-proj-…,
- * sk-svcacct-…, sk-admin-…, or sk- and letters). Real keys are 40 characters and longer; the length floors
+ * sk-svcacct-…, sk-admin-…, or sk- and letters), ElevenLabs (sk_ and letters), xAI (xai-… and xai-token-…), Amazon Bedrock (ABSK…, bedrock-api-key-…). Real keys are 40 characters and longer; the length floors
  * leave redacted hints such as "sk-ant-api03-R2D...igAA" and names such as "sk-test-key" alone.
  */
 export const KEY_STRING = new RegExp(
@@ -24,6 +24,10 @@ export const KEY_STRING = new RegExp(
     String.raw`(?<![0-9A-Za-z])sk-or-v\d+-[0-9A-Za-z]{24,}`,
     String.raw`(?<![0-9A-Za-z])sk-(?:proj|svcacct|admin|None)-[0-9A-Za-z_-]{24,}`,
     String.raw`(?<![0-9A-Za-z])sk-[0-9A-Za-z]{32,}`,
+    String.raw`(?<![0-9A-Za-z])sk_[0-9A-Za-z]{32,}`,
+    String.raw`(?<![0-9A-Za-z])xai-(?:token-)?[0-9A-Za-z]{40,}`,
+    String.raw`(?<![0-9A-Za-z])ABSK[0-9A-Za-z+/=]{40,}`,
+    String.raw`\bbedrock-api-key-[0-9A-Za-z+/=_-]{40,}`,
   ].join("|"),
 );
 

@@ -16,7 +16,7 @@
  * can't carry a marker, so the watcher records its blocks in its local ledger (see src/ledger.mjs).
  */
 import { requestJson } from "../http.mjs";
-import { blockMarker, createLedger, ledgerRails, recordBlock } from "../ledger.mjs";
+import { blockMarker, blockOn, createLedger, ledgerRails, settleRecords, startRestore, switchOff, switchOn } from "../ledger.mjs";
 import { hoursOf, pacer, serviceFor, toSeries } from "./common.mjs";
 
 const VERSION = "2023-06-01";
@@ -68,8 +68,9 @@ export function createAnthropicProvider(config) {
   const setStatus = (id, status) => anthropic(`/v1/organizations/api_keys/${encodeURIComponent(id)}`, { method: "POST", body: { status } });
 
   async function listKeys() {
-    const st = ledger.load();
-    return (await listRaw()).map((raw) => ({
+    const list = await listRaw();
+    const st = settleRecords(ledger, new Map(list.map((raw) => [raw.id, raw.status === "inactive"])));
+    return list.map((raw) => ({
       keyId: raw.id,
       uid: raw.id,
       displayName: raw.name || "",
@@ -129,46 +130,34 @@ export function createAnthropicProvider(config) {
     return out;
   }
 
+  const isOff = async (uid) => (await getKey(uid))?.status === "inactive";
+
   async function block(key, { incidentId, commandId, now = new Date() }) {
-    const st = ledger.load();
-    if (st.blocks[key.uid]) return { alreadyBlocked: true, incidentId: st.blocks[key.uid].incidentId };
     const current = await getKey(key.uid);
+    const mine = blockOn(ledger.load(), key.uid);
+    // A record on a key that works again is from a block that didn't last. A new block replaces it.
+    if (mine && current?.status === "inactive") return { alreadyBlocked: true, incidentId: mine.incidentId };
     if (current?.status !== "active") throw new Error(`The key is ${current?.status || "missing"}, not active`);
-    // Record first: if the watcher stops between the two calls, the next run still knows this block is its own.
-    recordBlock(st, key.uid, { incidentId, commandId }, now);
-    ledger.save(st);
-    try {
-      const updated = await setStatus(key.uid, "inactive");
-      const after = updated?.status ? updated : await getKey(key.uid);
-      if (after?.status !== "inactive") throw new Error(`Key update returned, but the status is ${after?.status}`);
-    } catch (error) {
-      delete st.blocks[key.uid];
-      st.recent.pop();
-      ledger.save(st);
-      throw error;
-    }
-    return { blockedAt: now.toISOString(), method: "status-inactive" };
+    const { note } = await switchOff({
+      ledger,
+      uid: key.uid,
+      entry: { incidentId, commandId },
+      now,
+      change: async () => (await setStatus(key.uid, "inactive"))?.status === "inactive",
+      isOff: () => isOff(key.uid),
+      waitMs: config.lookAgainMs,
+    });
+    return { blockedAt: now.toISOString(), method: "status-inactive", note };
   }
 
   /** Back to active, only for a block this watcher made for this incident. */
   async function restore(key, { incidentId, now = new Date() }) {
-    const st = ledger.load();
-    const b = st.blocks[key.uid];
-    if (!b || b.incidentId !== incidentId) return { ok: false, reason: "not-blocked-by-this-incident" };
     const current = await getKey(key.uid);
-    if (current?.status === "active") {
-      delete st.blocks[key.uid];
-      ledger.save(st);
-      return { ok: true, restoredAt: now.toISOString(), note: "changed-outside-keyll" };
-    }
-    if (current?.status !== "inactive") return { ok: false, reason: `key-${current?.status || "missing"}` };
+    if (current?.status !== "inactive" && current?.status !== "active") return { ok: false, reason: `key-${current?.status || "missing"}` };
+    const done = startRestore({ ledger, uid: key.uid, incidentId, off: current.status === "inactive", now });
+    if (done) return done;
     if (current.expires_at && Date.parse(current.expires_at) <= now.getTime()) return { ok: false, reason: "key-expired" };
-    const updated = await setStatus(key.uid, "active");
-    const after = updated?.status ? updated : await getKey(key.uid);
-    if (after?.status !== "active") throw new Error(`Key update returned, but the status is ${after?.status}`);
-    delete st.blocks[key.uid];
-    ledger.save(st);
-    return { ok: true, restoredAt: now.toISOString() };
+    return switchOn({ ledger, uid: key.uid, now, change: async () => (await setStatus(key.uid, "active"))?.status === "active", isOff: () => isOff(key.uid), waitMs: config.lookAgainMs });
   }
 
   return {

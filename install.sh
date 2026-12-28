@@ -8,6 +8,11 @@
 # --public-key adds a Keyll signing key to the ones built into src/trusted-keys.mjs. The watcher only runs
 # commands signed by a trusted key, for this workspace and this watcher.
 #
+# Watchers before 0.3 ran as a Cloud Run job, which costs about $45 a month. To move one to the service this script
+# sets up now, with its token, its mode and its limits as they are:
+#   ./install.sh --project my-app-prod --region us-central1 --move
+# The job is only removed once the service has finished a run. If it doesn't, the job goes on as before.
+#
 # To run the watcher on your own servers instead of Cloud Run, add --target onprem. The script then only
 # sets up the Google side (role and service account) and writes keyll-watcher.env plus a credentials file:
 #     --target onprem --credentials wif --wif-provider projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider> \
@@ -20,9 +25,9 @@
 #   custom role      keyllWatcher: apikeys.keys.get, apikeys.keys.list, apikeys.keys.update, monitoring.timeSeries.list
 #   service account  keyll-watcher, the only identity that holds that role
 #   secret           keyll-watcher-token, readable by keyll-watcher only
-#   Cloud Run job    keyll-watcher, built from this directory (or --image)
-#   service account  keyll-scheduler, allowed to start that one job and nothing else
-#   Cloud Scheduler  keyll-watcher-every-minute, runs the job every minute
+#   Cloud Run        the private service keyll-watcher, built from this directory (or --image)
+#   service account  keyll-scheduler, allowed to call that one service and nothing else
+#   Cloud Scheduler  keyll-watcher-every-minute, calls the service every minute
 #
 # If Cloud Build lacks the role it needs to build the watcher, the script asks before it grants it. With --yes it
 # doesn't grant it, and prints the command instead.
@@ -30,9 +35,9 @@
 # The watcher token is read from KEYLL_TOKEN, --token-file, or a hidden prompt. It never appears on the command line.
 set -euo pipefail
 
-PROJECT="" REGION="us-central1" KEYLL_URL="" WORKSPACE_ID="" WATCHER_ID="" PUBLIC_KEY="" MODE="dry-run" IMAGE="" TOKEN_FILE="" YES=0
+PROJECT="" REGION="us-central1" KEYLL_URL="" WORKSPACE_ID="" WATCHER_ID="" PUBLIC_KEY="" MODE="dry-run" IMAGE="" TOKEN_FILE="" YES=0 MOVE=0
 TARGET="cloud-run" CREDENTIALS="wif" WIF_PROVIDER="" WIF_PRINCIPAL="" WIF_TOKEN_FILE="" OUT_DIR="."
-JOB="keyll-watcher" SA_NAME="keyll-watcher" SCHED_SA_NAME="keyll-scheduler" ROLE_ID="keyllWatcher" SECRET="keyll-watcher-token" SCHEDULE_NAME="keyll-watcher-every-minute"
+SERVICE="keyll-watcher" JOB="keyll-watcher" SA_NAME="keyll-watcher" SCHED_SA_NAME="keyll-scheduler" ROLE_ID="keyllWatcher" SECRET="keyll-watcher-token" SCHEDULE_NAME="keyll-watcher-every-minute" CHECK_NAME="keyll-watcher-check"
 PERMISSIONS="apikeys.keys.get,apikeys.keys.list,apikeys.keys.update,monitoring.timeSeries.list"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -40,11 +45,13 @@ die() { printf '\n\033[31mError:\033[0m %s\n' "$*" >&2; exit 1; }
 step() { STEP="$*"; printf '\n\033[1m%s\033[0m\n' "$*"; }
 
 # What Google said about the last command that failed.
-STEP="" ERR="$(mktemp)"
+STEP="" SWITCHING=0 CHECKING=0 ERR="$(mktemp)"
 finish() {
   local code=$?
   rm -f "$ERR"
   [[ $code -eq 0 || -z "$STEP" ]] || printf '\nThe install stopped at "%s". It'"'"'s safe to run it again: it keeps what is already there.\n' "$STEP" >&2
+  [[ $CHECKING -eq 0 ]] || drop_check
+  [[ $SWITCHING -eq 0 ]] || printf 'The watcher may not be running right now. Run the same command again soon.\n' >&2
 }
 trap finish EXIT
 
@@ -94,14 +101,33 @@ while [[ $# -gt 0 ]]; do
     --wif-token-file) WIF_TOKEN_FILE="$2"; shift 2 ;;
     --out-dir) OUT_DIR="$2"; shift 2 ;;
     --role-id) ROLE_ID="$2"; shift 2 ;;
+    --move) MOVE=1; shift ;;
     --yes|-y) YES=1; shift ;;
-    -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,35p' "$0"; exit 0 ;;
     *) die "Unknown option $1 (see --help)" ;;
   esac
 done
 
 command -v gcloud >/dev/null || die "gcloud isn't installed. Use Cloud Shell, or install the Google Cloud CLI."
 [[ -n "$PROJECT" ]] || die "--project is required"
+G=(--project "$PROJECT" --quiet)
+
+# The settings of a job from an earlier version, except for the token, which is a secret and stays where it is.
+SETTINGS=""
+if [[ $MOVE -eq 1 ]]; then
+  [[ "$TARGET" == "cloud-run" ]] || die "--move is for watchers on Cloud Run"
+  ENV_PATH="spec.template.spec.template.spec.containers"
+  if ! SETTINGS="$(gcloud run jobs describe "$JOB" --region "$REGION" "${G[@]}" --flatten "${ENV_PATH}[].env[]" \
+    --format "value[separator='='](${ENV_PATH}.env.name,${ENV_PATH}.env.value)" 2> "$ERR")"; then
+    cat "$ERR" >&2
+    die "Couldn't read the job $JOB in $REGION, so there's nothing to move. Is it in another region? Then add --region."
+  fi
+  SETTINGS="$(grep -E '^(KEYLL_[A-Z_]+|GCP_PROJECT)=.' <<< "$SETTINGS" | grep -vE '^KEYLL_TOKEN' || true)"
+  setting() { sed -n "s/^$1=//p" <<< "$SETTINGS" | head -n 1; }
+  KEYLL_URL="$(setting KEYLL_URL)" WORKSPACE_ID="$(setting KEYLL_WORKSPACE_ID)" WATCHER_ID="$(setting KEYLL_WATCHER_ID)"
+  MODE="$(setting KEYLL_MODE)" MODE="${MODE:-dry-run}" PUBLIC_KEY=""
+  [[ -n "$KEYLL_URL" && -n "$WORKSPACE_ID" && -n "$WATCHER_ID" ]] || die "The job $JOB is missing settings, so it can't be moved. Nothing has changed. Make a new token on the watcher's page in Keyll and use the install command there."
+fi
 [[ "$KEYLL_URL" =~ ^https:// || "$KEYLL_URL" =~ ^http://(localhost|127\.0\.0\.1) ]] || die "--keyll-url must be an https URL"
 [[ "$WATCHER_ID" =~ ^[0-9a-f-]{36}$ ]] || die "--watcher-id should be the ID shown in the Keyll dashboard"
 [[ "$WORKSPACE_ID" =~ ^[0-9a-f-]{36}$ ]] || die "--workspace-id should be the ID in the install command from the Keyll dashboard"
@@ -121,7 +147,6 @@ fi
 SA="${SA_NAME}@${PROJECT}.iam.gserviceaccount.com"
 SCHED_SA="${SCHED_SA_NAME}@${PROJECT}.iam.gserviceaccount.com"
 ROLE="projects/${PROJECT}/roles/${ROLE_ID}"
-G=(--project "$PROJECT" --quiet)
 ROLE_FLAG=""
 [[ "$ROLE_ID" == "keyllWatcher" ]] || ROLE_FLAG=" --role-id $ROLE_ID"
 
@@ -141,19 +166,37 @@ cat <<PLAN
   4. $([[ "$CREDENTIALS" == "wif" ]] && echo "Let $WIF_PRINCIPAL act as $SA_NAME, and write a keyless credentials file for it" || echo "Create a key for $SA_NAME (a long-lived secret: keep it safe)")
   5. Write $OUT_DIR/keyll-watcher.env and $OUT_DIR/keyll-watcher-credentials.json, readable only by you
 PLAN
+elif [[ $MOVE -eq 1 ]]; then
+cat <<PLAN
+  1. $([[ -n "$IMAGE" ]] && echo "Deploy the private Cloud Run service $SERVICE from $IMAGE" || echo "Build this directory with Cloud Build and deploy it as the private Cloud Run service $SERVICE")
+  2. Let $SCHED_SA_NAME call that service
+  3. Wait until Cloud Scheduler can call it, with a schedule for that only ($CHECK_NAME, removed again). The job keeps running
+  4. Take the every-minute schedule off the job and wait a minute, so that the job's last run is over
+  5. Put the schedule on the service and wait for a run that works
+  6. Remove the old Cloud Run job $JOB. If no run works, put the schedule back on the job instead
+
+These settings of the job stay as they are:
+$(sed 's/^/  /' <<< "$SETTINGS")
+
+During steps 4 and 5 nothing watches your keys, usually for one or two minutes.
+PLAN
 else
 cat <<PLAN
-  1. Enable APIs: apikeys, monitoring, run, cloudscheduler, secretmanager$([[ -z "$IMAGE" ]] && echo ", cloudbuild, artifactregistry")
+  1. Enable APIs: apikeys, monitoring, run, cloudscheduler, secretmanager, logging$([[ -z "$IMAGE" ]] && echo ", cloudbuild, artifactregistry")
   2. Create the custom role $ROLE_ID with exactly: ${PERMISSIONS//,/, }
   3. Create the service account $SA and grant it that role on the project
   4. Store your watcher token in the secret $SECRET, readable only by $SA_NAME
-  5. $([[ -n "$IMAGE" ]] && echo "Deploy the Cloud Run job $JOB from $IMAGE" || echo "Build this directory with Cloud Build and deploy it as the Cloud Run job $JOB")
-  6. Create the service account $SCHED_SA_NAME, allowed to run that job only
-  7. Run the job every minute with Cloud Scheduler ($SCHEDULE_NAME)
+  5. $([[ -n "$IMAGE" ]] && echo "Deploy the private Cloud Run service $SERVICE from $IMAGE" || echo "Build this directory with Cloud Build and deploy it as the private Cloud Run service $SERVICE")
+  6. Create the service account $SCHED_SA_NAME, allowed to call that service only
+  7. Call the service every minute with Cloud Scheduler ($SCHEDULE_NAME), and wait for a run that works.
+     The first run can take 10 minutes, because Google needs time to let the schedule in
+PLAN
+fi
+if [[ "$TARGET" == "cloud-run" ]]; then
+cat <<PLAN
 
-Cost: Google bills you for this, not Keyll. Cloud Run charges at least a minute for each run, so a run every minute
-is about \$45 a month in us-central1 after the free tier. To avoid that, run the watcher on a server you already
-have: --target onprem.
+Cost: Google bills you for this, not Keyll. Expect \$0 to \$3 a month: Cloud Run's free tier covers it, unless other
+projects on your billing account already use that up. Cloud Scheduler is \$0.10 a month after three free schedules.
 PLAN
 fi
 cat <<PLAN
@@ -166,6 +209,7 @@ if [[ $YES -eq 0 ]]; then
   [[ "$answer" =~ ^[Yy] ]] || { echo "Nothing changed."; exit 0; }
 fi
 
+if [[ $MOVE -eq 0 ]]; then
 TOKEN="${KEYLL_TOKEN:-}"
 [[ -n "$TOKEN_FILE" ]] && TOKEN="$(tr -d '\r\n' < "$TOKEN_FILE")"
 if [[ -z "$TOKEN" ]]; then
@@ -179,7 +223,7 @@ if [[ "$TARGET" == "onprem" ]]; then
   APIS=(apikeys.googleapis.com monitoring.googleapis.com iam.googleapis.com)
   [[ "$CREDENTIALS" == "wif" ]] && APIS+=(iamcredentials.googleapis.com sts.googleapis.com)
 else
-  APIS=(apikeys.googleapis.com monitoring.googleapis.com run.googleapis.com cloudscheduler.googleapis.com secretmanager.googleapis.com iam.googleapis.com)
+  APIS=(apikeys.googleapis.com monitoring.googleapis.com run.googleapis.com cloudscheduler.googleapis.com secretmanager.googleapis.com logging.googleapis.com iam.googleapis.com)
   [[ -z "$IMAGE" ]] && APIS+=(cloudbuild.googleapis.com artifactregistry.googleapis.com)
 fi
 gcloud services enable "${APIS[@]}" "${G[@]}"
@@ -202,7 +246,6 @@ elif ! retry gcloud iam roles create "$ROLE_ID" --title "Keyll watcher" --stage 
 fi
 
 step "Service account $SA_NAME"
-NEW_SA=0
 if ! gcloud iam service-accounts describe "$SA" "${G[@]}" >/dev/null 2>&1; then
   retry gcloud iam service-accounts create "$SA_NAME" --display-name "Keyll watcher" "${G[@]}"
   NEW_SA=1
@@ -265,12 +308,32 @@ fi
 retry gcloud secrets add-iam-policy-binding "$SECRET" --member "serviceAccount:$SA" --role roles/secretmanager.secretAccessor "${G[@]}" >/dev/null
 unset TOKEN
 
-step "Cloud Run job $JOB"
-ENV_VARS="KEYLL_URL=${KEYLL_URL},KEYLL_WORKSPACE_ID=${WORKSPACE_ID},KEYLL_WATCHER_ID=${WATCHER_ID},KEYLL_MODE=${MODE},GCP_PROJECT=${PROJECT}"
-[[ -n "$PUBLIC_KEY" ]] && ENV_VARS="${ENV_VARS},KEYLL_PUBLIC_KEYS=${PUBLIC_KEY}"
-# 512Mi and 1 CPU are the least that Cloud Run accepts for a job.
-DEPLOY=(gcloud run jobs deploy "$JOB" --region "$REGION" --service-account "$SA" --set-env-vars "$ENV_VARS"
-  --set-secrets "KEYLL_TOKEN=${SECRET}:latest" --task-timeout 55s --max-retries 0 --tasks 1 --memory 512Mi --cpu 1 "${G[@]}")
+fi # not --move
+
+OLD_JOB=0
+! gcloud run jobs describe "$JOB" --region "$REGION" "${G[@]}" >/dev/null 2>&1 || OLD_JOB=1
+
+step "Cloud Run service $SERVICE"
+if [[ $MOVE -eq 0 ]]; then
+  SETTINGS="KEYLL_URL=${KEYLL_URL}
+KEYLL_WORKSPACE_ID=${WORKSPACE_ID}
+KEYLL_WATCHER_ID=${WATCHER_ID}
+KEYLL_MODE=${MODE}
+GCP_PROJECT=${PROJECT}"
+  [[ -z "$PUBLIC_KEY" ]] || SETTINGS="${SETTINGS}
+KEYLL_PUBLIC_KEYS=${PUBLIC_KEY}"
+fi
+# A running service keeps the token it started with. This line makes every install a new version, which reads it again.
+SETTINGS="${SETTINGS}
+KEYLL_SET_AT=$(date +%s)"
+# "^;;^" tells gcloud to split at ;; because a setting can hold commas.
+ENV_VARS="^;;^${SETTINGS//$'\n'/;;}"
+# Private, only reachable by Google services in this project, and never two runs at once: one instance, one request.
+# Requests are billed by the 100 ms, and a run mostly waits for answers, so half a CPU is plenty.
+DEPLOY=(gcloud run deploy "$SERVICE" --region "$REGION" --service-account "$SA" --set-env-vars "$ENV_VARS"
+  --set-secrets "KEYLL_TOKEN=${SECRET}:latest" --command node --args "bin/keyll-watcher.mjs,serve"
+  --no-allow-unauthenticated --ingress internal --concurrency 1 --min-instances 0 --max-instances 1 --timeout 55s
+  --cpu 0.5 --memory 512Mi --execution-environment gen1 --cpu-throttling --no-cpu-boost "${G[@]}")
 if [[ -n "$IMAGE" ]]; then DEPLOY+=(--image "$IMAGE"); else DEPLOY+=(--source "$HERE"); fi
 
 # Cloud Build runs as one of Google's own service accounts. Many projects never gave it a role.
@@ -313,7 +376,7 @@ HELP
   gcloud projects add-iam-policy-binding "$PROJECT" --member "serviceAccount:$BUILDER" --role roles/run.builder --condition None --quiet >/dev/null
 }
 
-BUILDER="" TRIES=0
+BUILDER="" TRIES=0 NEW_SA="${NEW_SA:-0}"
 until watch_errors "${DEPLOY[@]}"; do
   TRIES=$((TRIES + 1))
   if build_account_refused; then
@@ -337,25 +400,112 @@ done
 step "Scheduler identity $SCHED_SA_NAME"
 gcloud iam service-accounts describe "$SCHED_SA" "${G[@]}" >/dev/null 2>&1 ||
   retry gcloud iam service-accounts create "$SCHED_SA_NAME" --display-name "Keyll watcher scheduler" "${G[@]}"
-retry gcloud run jobs add-iam-policy-binding "$JOB" --region "$REGION" --member "serviceAccount:$SCHED_SA" --role roles/run.invoker "${G[@]}" >/dev/null
+retry gcloud run services add-iam-policy-binding "$SERVICE" --region "$REGION" --member "serviceAccount:$SCHED_SA" --role roles/run.invoker "${G[@]}" >/dev/null
+URL="$(gcloud run services describe "$SERVICE" --region "$REGION" "${G[@]}" --format 'value(status.url)')"
+[[ "$URL" == https://* ]] || die "Google didn't say what the address of the service is."
 
-step "Every-minute schedule"
-URI="https://run.googleapis.com/v2/projects/${PROJECT}/locations/${REGION}/jobs/${JOB}:run"
-SCHED=(--location "$REGION" --schedule "* * * * *" --uri "$URI" --http-method POST --oauth-service-account-email "$SCHED_SA" "${G[@]}")
-if gcloud scheduler jobs describe "$SCHEDULE_NAME" --location "$REGION" "${G[@]}" >/dev/null 2>&1; then
-  retry gcloud scheduler jobs update http "$SCHEDULE_NAME" "${SCHED[@]}" >/dev/null
+SCHED=(--location "$REGION" --schedule "* * * * *" --http-method POST "${G[@]}")
+TO_SERVICE=(--uri "$URL" --oidc-service-account-email "$SCHED_SA" --oidc-token-audience "$URL" --attempt-deadline 60s "${SCHED[@]}")
+TO_JOB=(--uri "https://run.googleapis.com/v2/projects/${PROJECT}/locations/${REGION}/jobs/${JOB}:run" --oauth-service-account-email "$SCHED_SA" "${SCHED[@]}")
+has_schedule() { gcloud scheduler jobs describe "$SCHEDULE_NAME" --location "$REGION" "${G[@]}" >/dev/null 2>&1; }
+drop_check() { gcloud scheduler jobs delete "$CHECK_NAME" --location "$REGION" "${G[@]}" >/dev/null 2>&1 || true; }
+drop_schedule() { ! has_schedule || gcloud scheduler jobs delete "$SCHEDULE_NAME" --location "$REGION" "${G[@]}" >/dev/null; }
+
+LOGS='resource.type="cloud_run_revision" AND resource.labels.service_name="'"$SERVICE"'"'
+# Waits until the service logs one of these messages without an error: wait_for_log <minutes> <schedule> <messages>.
+# RESULT says how the last try went. BLOCKED=1 if Google itself still turns the schedule away: a new service account can
+# take 7 minutes or longer to be let in, and the schedule tries again every minute.
+wait_for_log() {
+  local limit=$(($1 * 60)) name="$2" messages="$3" since waited=0 last=""
+  RESULT="Nothing has reached the service yet." BLOCKED=0
+  since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  gcloud scheduler jobs run "$name" --location "$REGION" "${G[@]}" >/dev/null 2>&1 || true
+  while [[ $waited -lt $limit ]]; do
+    sleep 10
+    waited=$((waited + 10))
+    if ! last="$(gcloud logging read "$LOGS AND jsonPayload.message=($messages) AND timestamp>=\"$since\"" \
+      --limit 1 --format 'value(severity,jsonPayload.errors,jsonPayload.error)' "${G[@]}" 2> "$ERR")"; then
+      RESULT="Couldn't read the log: $(head -n 3 "$ERR")"
+    elif [[ "$last" == INFO* ]]; then
+      return 0
+    elif [[ -n "$last" ]]; then
+      RESULT="The last run failed: $last"
+    fi
+    [[ $((waited % 60)) -ne 0 ]] || echo "  Still waiting, $((waited / 60)) of at most $1 minutes."
+  done
+  # 7 is "permission denied" and 16 is "not authenticated".
+  if [[ "$RESULT" == Nothing* ]]; then
+    case "$(gcloud scheduler jobs describe "$name" --location "$REGION" "${G[@]}" --format 'value(status.code)' 2>/dev/null || true)" in
+      7|16) BLOCKED=1 RESULT="Google doesn't let $SCHED_SA_NAME call the service yet." ;;
+    esac
+  fi
+  return 1
+}
+wait_for_run() { wait_for_log "$1" "$SCHEDULE_NAME" '"run finished" OR "run crashed" OR "run stopped"'; }
+
+if [[ $OLD_JOB -eq 1 ]]; then
+  step "Checking that Cloud Scheduler can call the service"
+  echo "The job keeps running meanwhile. Google can take 7 minutes or longer to let a schedule in."
+  # Asks the service whether it's there, which starts no run.
+  CHECKING=1
+  drop_check
+  if ! retry gcloud scheduler jobs create http "$CHECK_NAME" --uri "$URL/ready" --location "$REGION" --schedule "* * * * *" --http-method GET \
+    --oidc-service-account-email "$SCHED_SA" --oidc-token-audience "$URL" --attempt-deadline 60s "${G[@]}" >/dev/null ||
+    ! wait_for_log 15 "$CHECK_NAME" '"reached"'; then
+    gcloud run services delete "$SERVICE" --region "$REGION" "${G[@]}" >/dev/null || true
+    die "The watcher wasn't moved. ${RESULT:-} The Cloud Run job was never stopped and runs as before. Try again later."
+  fi
+  drop_check
+  CHECKING=0
+
+  step "Moving from the job to the service"
+  SWITCHING=1
+  drop_schedule
+  echo "Waiting a minute, so that the job's last run is over."
+  sleep 60
+  if retry gcloud scheduler jobs create http "$SCHEDULE_NAME" "${TO_SERVICE[@]}" >/dev/null && wait_for_run 3; then
+    SWITCHING=0
+    gcloud run jobs delete "$JOB" --region "$REGION" "${G[@]}" >/dev/null ||
+      echo "The service works, but the old job is still there. Without a schedule it costs nothing. Remove it with: gcloud run jobs delete $JOB --project $PROJECT --region $REGION" >&2
+  else
+    echo "The service hasn't finished a run that worked. ${RESULT:-} Putting the job back." >&2
+    drop_schedule
+    # The service's last run may still be going.
+    sleep 60
+    gcloud scheduler jobs create http "$SCHEDULE_NAME" "${TO_JOB[@]}" >/dev/null
+    SWITCHING=0
+    gcloud run services delete "$SERVICE" --region "$REGION" "${G[@]}" >/dev/null || true
+    die "The watcher wasn't moved. The Cloud Run job runs every minute again, as before."
+  fi
 else
-  retry gcloud scheduler jobs create http "$SCHEDULE_NAME" "${SCHED[@]}" >/dev/null
+  step "Every-minute schedule"
+  if has_schedule; then
+    retry gcloud scheduler jobs update http "$SCHEDULE_NAME" "${TO_SERVICE[@]}" >/dev/null
+  else
+    retry gcloud scheduler jobs create http "$SCHEDULE_NAME" "${TO_SERVICE[@]}" >/dev/null
+  fi
+  echo "Waiting for the first scheduled run. In a new install Google can take 7 minutes or longer to let the schedule in."
+  if ! wait_for_run 10; then
+    [[ $BLOCKED -eq 1 ]] || die "Everything is set up and runs every minute, but no run has worked yet. $RESULT
+See the log with: gcloud logging read '$LOGS' --project $PROJECT --limit 20"
+    cat <<DONE
+
+Everything is set up, but the watcher isn't running yet. $RESULT
+That usually goes away by itself, and the schedule tries again every minute, so there's nothing to do now. Check in 15
+minutes that the Keyll dashboard shows the watcher as connected. If it doesn't, run this install again.
+It will start in $MODE mode.
+DONE
+    exit 0
+  fi
 fi
-gcloud run jobs execute "$JOB" --region "$REGION" "${G[@]}" >/dev/null || true
 
 cat <<DONE
 
-Done. The watcher runs every minute and the Keyll dashboard shows its first heartbeat within a minute or two.
+Done. The watcher runs every minute, and its last run worked. The Keyll dashboard shows it as connected.
 It's in $MODE mode.$([[ "$MODE" == "dry-run" ]] && printf '%s' " It won't block any key. When you're ready:
 
-  gcloud run jobs update $JOB --project $PROJECT --region $REGION --update-env-vars KEYLL_MODE=enforce")
+  gcloud run services update $SERVICE --project $PROJECT --region $REGION --update-env-vars KEYLL_MODE=enforce")
 
-Logs: gcloud logging read 'resource.type="cloud_run_job" AND resource.labels.job_name="$JOB"' --project $PROJECT --limit 20
+Logs: gcloud logging read '$LOGS' --project $PROJECT --limit 20
 Remove everything: ./uninstall.sh --project $PROJECT --region $REGION$ROLE_FLAG
 DONE

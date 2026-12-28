@@ -21,7 +21,7 @@
  * while it was blocked, the restore keeps their change. The watcher never deletes or expires a key.
  */
 import { HttpError, requestJson } from "../http.mjs";
-import { blockMarker, createLedger, ledgerRails, recordBlock } from "../ledger.mjs";
+import { blockMarker, blockOn, createLedger, forgetBlock, ledgerRails, switchOff, switchOn } from "../ledger.mjs";
 import { hoursOf, pacer, serviceFor, toSeries } from "./common.mjs";
 
 /** Read-only: lists and reads, no model requests. */
@@ -199,44 +199,57 @@ export function createOpenAIProvider(config) {
 
   const updateScopes = (key, scopes) => openai(`/projects/${encodeURIComponent(key.projectId)}/api_keys/${encodeURIComponent(key.uid)}`, { method: "POST", body: { scopes } });
 
+  /**
+   * Is the key narrowed to read-only? Only the audit log shows it. An entry that isn't there yet proves nothing, so without one
+   * this is null: can't tell.
+   */
+  async function isOff(uid) {
+    const latest = (await recordedScopes()).get(uid);
+    return latest && sameScopes(latest.scopes, BLOCK_SCOPES) ? true : null;
+  }
+
+  /** Did someone give the key other permissions after this block? */
+  const changedSince = (latest, b) => !!latest && latest.at >= Date.parse(b.blockedAt) / 1000 - 120 && !sameScopes(latest.scopes, BLOCK_SCOPES);
+
   async function block(key, { incidentId, commandId, now = new Date() }) {
     if (!config.openaiBlock) return { refused: "alert-only-provider" };
-    const st = ledger.load();
-    if (st.blocks[key.uid]) return { alreadyBlocked: true, incidentId: st.blocks[key.uid].incidentId };
     const recorded = (await recordedScopes()).get(key.uid);
+    const mine = blockOn(ledger.load(), key.uid);
+    // A block that nobody was sure about is tried again, unless the audit log shows by now that it went through.
+    if (mine && !changedSince(recorded, mine) && (!mine.unsure || (recorded && sameScopes(recorded.scopes, BLOCK_SCOPES)))) return { alreadyBlocked: true, incidentId: mine.incidentId };
     if (!recorded) return { refused: "scopes-not-recorded" };
     if (key.details?.expiresAt && Date.parse(key.details.expiresAt) <= now.getTime()) throw new Error("The key has expired");
-    recordBlock(st, key.uid, { incidentId, commandId, savedScopes: recorded.scopes, projectId: key.projectId }, now);
-    ledger.save(st);
-    try {
-      await updateScopes(key, BLOCK_SCOPES);
-    } catch (error) {
-      delete st.blocks[key.uid];
-      st.recent.pop();
-      ledger.save(st);
-      throw error;
-    }
-    return { blockedAt: now.toISOString(), method: "scopes-read-only" };
+    const { note } = await switchOff({
+      ledger,
+      uid: key.uid,
+      entry: { incidentId, commandId, savedScopes: recorded.scopes, projectId: key.projectId },
+      now,
+      change: async () => (await updateScopes(key, BLOCK_SCOPES), true),
+      isOff: () => isOff(key.uid),
+      waitMs: config.lookAgainMs,
+    });
+    return { blockedAt: now.toISOString(), method: "scopes-read-only", note };
   }
 
   /** Writes back exactly the saved scopes, unless someone changed the key's scopes by hand while it was blocked. */
   async function restore(key, { incidentId, now = new Date() }) {
-    const st = ledger.load();
-    const b = st.blocks[key.uid];
+    const b = ledger.load().blocks[key.uid];
     if (!b || b.incidentId !== incidentId) return { ok: false, reason: "not-blocked-by-this-incident" };
     if (!Array.isArray(b.savedScopes)) return { ok: false, reason: "no-saved-scopes" };
-    const latest = (await recordedScopes()).get(key.uid);
-    const blockedAt = Date.parse(b.blockedAt) / 1000;
-    if (latest && latest.at >= blockedAt - 120 && !sameScopes(latest.scopes, BLOCK_SCOPES)) {
-      delete st.blocks[key.uid];
-      ledger.save(st);
+    if (changedSince((await recordedScopes()).get(key.uid), b)) {
+      forgetBlock(ledger, key.uid);
       return { ok: true, restoredAt: now.toISOString(), note: "changed-outside-keyll" };
     }
     if (key.details?.expiresAt && Date.parse(key.details.expiresAt) <= now.getTime()) return { ok: false, reason: "key-expired" };
-    await updateScopes({ ...key, projectId: key.projectId || b.projectId }, b.savedScopes);
-    delete st.blocks[key.uid];
-    ledger.save(st);
-    return { ok: true, restoredAt: now.toISOString() };
+    return switchOn({
+      ledger,
+      uid: key.uid,
+      now,
+      change: async () => (await updateScopes({ ...key, projectId: key.projectId || b.projectId }, b.savedScopes), true),
+      // The log shows the saved permissions once the change is through.
+      isOff: async () => (changedSince((await recordedScopes()).get(key.uid), b) ? false : null),
+      waitMs: config.lookAgainMs,
+    });
   }
 
   return {

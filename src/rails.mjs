@@ -9,6 +9,7 @@
  *   reversible only           a block that can't be undone (Resend deletes keys) needs KEYLL_ALLOW_DELETE=true
  *   OpenAI                    blocks need KEYLL_OPENAI_BLOCK=recorded-scopes
  *   the watcher's own key     never blocked
+ *   alert-only keys           a key that the provider's API can't switch off, or not on its own, is never blocked
  *   restore never widens      a restore only undoes this watcher's own block of that key, for that incident, back
  *                             to exactly what the key had (checked by each provider)
  *   replays                   a command whose sequence number isn't newer than the last one run for that key
@@ -32,6 +33,7 @@ export function railsCheck(command, key, { config, provider, blocksLastHour, las
   if (config.mode !== "enforce") return "dry-run";
   if (matchesKey(config.protectedKeys, key)) return "protected";
   if (key.self || provider.isSelf(key)) return "watcher-key";
+  if (key.details?.alertOnly) return "alert-only-key";
   if (provider.capabilities.block === "none") return provider.capabilities.destructive ? "destructive-not-allowed" : "alert-only-provider";
   if (provider.capabilities.destructive && !config.allowDelete) return "destructive-not-allowed";
   if (blocksLastHour >= config.maxBlocksPerHour) return "block-limit";

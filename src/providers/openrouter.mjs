@@ -16,7 +16,7 @@
  * disabled: true and restoring sets it back, with the same secret, only for keys this watcher disabled.
  */
 import { HttpError, requestJson } from "../http.mjs";
-import { blockMarker, createLedger, ledgerRails, recordBlock } from "../ledger.mjs";
+import { blockMarker, blockOn, createLedger, ledgerRails, settleRecords, startRestore, switchOff, switchOn } from "../ledger.mjs";
 import { pacer } from "./common.mjs";
 
 const round = (n) => Math.round(n * 1e6) / 1e6;
@@ -67,8 +67,8 @@ export function createOpenRouterProvider(config) {
 
   let lastRaw = [];
   async function listKeys() {
-    const st = ledger.load();
     lastRaw = await listRaw();
+    const st = settleRecords(ledger, new Map(lastRaw.map((k) => [k.hash, !!k.disabled])));
     return lastRaw.map((k) => {
       const limit = k.limit === null || k.limit === undefined ? null : Number(k.limit);
       return {
@@ -118,43 +118,34 @@ export function createOpenRouterProvider(config) {
     return out;
   }
 
+  const isOff = async (hash) => (await getKey(hash))?.disabled === true;
+
   async function block(key, { incidentId, commandId, now = new Date() }) {
-    const st = ledger.load();
-    if (st.blocks[key.uid]) return { alreadyBlocked: true, incidentId: st.blocks[key.uid].incidentId };
     const current = await getKey(key.uid);
     if (!current) throw new Error("The key no longer exists");
+    const mine = blockOn(ledger.load(), key.uid);
+    // A record on a key that works again is from a block that didn't last. A new block replaces it.
+    if (mine && current.disabled) return { alreadyBlocked: true, incidentId: mine.incidentId };
     if (current.disabled) throw new Error("The key is already disabled");
-    recordBlock(st, key.uid, { incidentId, commandId }, now);
-    ledger.save(st);
-    try {
-      const updated = await patchKey(key.uid, { disabled: true });
-      if (updated?.disabled !== true) throw new Error("Key update returned, but the key isn't disabled");
-    } catch (error) {
-      delete st.blocks[key.uid];
-      st.recent.pop();
-      ledger.save(st);
-      throw error;
-    }
-    return { blockedAt: now.toISOString(), method: "disabled" };
+    const { note } = await switchOff({
+      ledger,
+      uid: key.uid,
+      entry: { incidentId, commandId },
+      now,
+      change: async () => (await patchKey(key.uid, { disabled: true }))?.disabled === true,
+      isOff: () => isOff(key.uid),
+      waitMs: config.lookAgainMs,
+    });
+    return { blockedAt: now.toISOString(), method: "disabled", note };
   }
 
   /** Enabled again, only for a key this watcher disabled for this incident. A key you disabled stays disabled. */
   async function restore(key, { incidentId, now = new Date() }) {
-    const st = ledger.load();
-    const b = st.blocks[key.uid];
-    if (!b || b.incidentId !== incidentId) return { ok: false, reason: "not-blocked-by-this-incident" };
     const current = await getKey(key.uid);
     if (!current) return { ok: false, reason: "key-missing" };
-    if (!current.disabled) {
-      delete st.blocks[key.uid];
-      ledger.save(st);
-      return { ok: true, restoredAt: now.toISOString(), note: "changed-outside-keyll" };
-    }
-    const updated = await patchKey(key.uid, { disabled: false });
-    if (updated?.disabled !== false) throw new Error("Key update returned, but the key is still disabled");
-    delete st.blocks[key.uid];
-    ledger.save(st);
-    return { ok: true, restoredAt: now.toISOString() };
+    const done = startRestore({ ledger, uid: key.uid, incidentId, off: !!current.disabled, now });
+    if (done) return done;
+    return switchOn({ ledger, uid: key.uid, now, change: async () => (await patchKey(key.uid, { disabled: false }))?.disabled === false, isOff: () => isOff(key.uid), waitMs: config.lookAgainMs });
   }
 
   return {

@@ -27,6 +27,12 @@ test("delete-only blocks need KEYLL_ALLOW_DELETE, and alert-only providers never
   assert.equal(check(cmd("block"), key, { provider: { capabilities: { block: "delete", destructive: true }, isSelf: () => false }, config: { allowDelete: true } }), null);
 });
 
+test("a key that its provider can't switch off is never blocked, and an undo still works", () => {
+  assert.equal(check(cmd("block"), { ...key, details: { alertOnly: true } }), "alert-only-key");
+  assert.equal(check(cmd("block"), { ...key, details: { alertOnly: false } }), null);
+  assert.equal(check(cmd("restore"), { ...key, details: { alertOnly: true } }), null);
+});
+
 test("an old or repeated sequence number is a replay", () => {
   assert.equal(check(cmd("block"), key, { lastSeq: 10 }), "replayed");
   assert.equal(check(cmd("restore"), key, { lastSeq: 11 }), "replayed");
