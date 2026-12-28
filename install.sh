@@ -3,7 +3,7 @@
 #
 #   ./install.sh --project my-app-prod --region us-central1 \
 #     --keyll-url https://app.keyll.cloud --workspace-id <id> --watcher-id <id> [--public-key <key>] \
-#     [--mode dry-run|enforce] [--image <image>] [--yes]
+#     [--mode dry-run|enforce] [--image <image>] [--role-id <name>] [--yes]
 #
 # --public-key adds a Keyll signing key to the ones built into src/trusted-keys.mjs. The watcher only runs
 # commands signed by a trusted key, for this workspace and this watcher.
@@ -24,6 +24,9 @@
 #   service account  keyll-scheduler, allowed to start that one job and nothing else
 #   Cloud Scheduler  keyll-watcher-every-minute, runs the job every minute
 #
+# If Cloud Build lacks the role it needs to build the watcher, the script asks before it grants it. With --yes it
+# doesn't grant it, and prints the command instead.
+#
 # The watcher token is read from KEYLL_TOKEN, --token-file, or a hidden prompt. It never appears on the command line.
 set -euo pipefail
 
@@ -34,7 +37,44 @@ PERMISSIONS="apikeys.keys.get,apikeys.keys.list,apikeys.keys.update,monitoring.t
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 die() { printf '\n\033[31mError:\033[0m %s\n' "$*" >&2; exit 1; }
-step() { printf '\n\033[1m%s\033[0m\n' "$*"; }
+step() { STEP="$*"; printf '\n\033[1m%s\033[0m\n' "$*"; }
+
+# What Google said about the last command that failed.
+STEP="" ERR="$(mktemp)"
+finish() {
+  local code=$?
+  rm -f "$ERR"
+  [[ $code -eq 0 || -z "$STEP" ]] || printf '\nThe install stopped at "%s". It'"'"'s safe to run it again: it keeps what is already there.\n' "$STEP" >&2
+}
+trap finish EXIT
+
+# Does the last error match this pattern? Google breaks long messages over several lines.
+said() { grep -qiE -- "$1" <<< "$(tr '\n' ' ' < "$ERR")"; }
+
+# Google confirms a new service account, role or API before all of its services know about it. This tries a command
+# again for up to 2 minutes, but only while the error says that something isn't there yet.
+NOT_THERE_YET='does not exist|NOT_FOUND|not found|Unknown service account|has not been used in project|SERVICE_DISABLED'
+retry() {
+  local waited=0 delay=3 code
+  while :; do
+    code=0
+    "$@" 2> "$ERR" || code=$?
+    if [[ $code -eq 0 || $waited -ge 120 ]] || ! said "$NOT_THERE_YET"; then
+      cat "$ERR" >&2
+      return "$code"
+    fi
+    if [[ $waited -eq 0 ]]; then
+      sed 's/^/  /' "$ERR" >&2
+      echo "  Google may not be ready to use what was just set up. Trying again for up to 2 minutes." >&2
+    fi
+    sleep "$delay"
+    waited=$((waited + delay))
+    delay=$((delay * 2 > 15 ? 15 : delay * 2))
+  done
+}
+
+# Runs a long command with its messages on screen, and keeps them for said().
+watch_errors() { { "$@" 2>&1 1>&3 3>&- | tee "$ERR" >&2; } 3>&1; }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -53,8 +93,9 @@ while [[ $# -gt 0 ]]; do
     --wif-principal) WIF_PRINCIPAL="$2"; shift 2 ;;
     --wif-token-file) WIF_TOKEN_FILE="$2"; shift 2 ;;
     --out-dir) OUT_DIR="$2"; shift 2 ;;
+    --role-id) ROLE_ID="$2"; shift 2 ;;
     --yes|-y) YES=1; shift ;;
-    -h|--help) sed -n '2,32p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
     *) die "Unknown option $1 (see --help)" ;;
   esac
 done
@@ -65,6 +106,7 @@ command -v gcloud >/dev/null || die "gcloud isn't installed. Use Cloud Shell, or
 [[ "$WATCHER_ID" =~ ^[0-9a-f-]{36}$ ]] || die "--watcher-id should be the ID shown in the Keyll dashboard"
 [[ "$WORKSPACE_ID" =~ ^[0-9a-f-]{36}$ ]] || die "--workspace-id should be the ID in the install command from the Keyll dashboard"
 [[ -z "$PUBLIC_KEY" || "$PUBLIC_KEY" =~ ^[A-Za-z0-9+/=]{40,}$ ]] || die "--public-key should be a base64 Ed25519 public key"
+[[ "$ROLE_ID" =~ ^[A-Za-z0-9_.]{3,64}$ ]] || die "--role-id can have letters, digits, periods and underscores"
 [[ "$MODE" == "dry-run" || "$MODE" == "enforce" ]] || die "--mode must be dry-run or enforce"
 [[ "$TARGET" == "cloud-run" || "$TARGET" == "onprem" ]] || die "--target must be cloud-run or onprem"
 if [[ "$TARGET" == "onprem" ]]; then
@@ -80,6 +122,8 @@ SA="${SA_NAME}@${PROJECT}.iam.gserviceaccount.com"
 SCHED_SA="${SCHED_SA_NAME}@${PROJECT}.iam.gserviceaccount.com"
 ROLE="projects/${PROJECT}/roles/${ROLE_ID}"
 G=(--project "$PROJECT" --quiet)
+ROLE_FLAG=""
+[[ "$ROLE_ID" == "keyllWatcher" ]] || ROLE_FLAG=" --role-id $ROLE_ID"
 
 ACCOUNT="$(gcloud config get-value account 2>/dev/null || true)"
 cat <<PLAN
@@ -106,6 +150,10 @@ cat <<PLAN
   5. $([[ -n "$IMAGE" ]] && echo "Deploy the Cloud Run job $JOB from $IMAGE" || echo "Build this directory with Cloud Build and deploy it as the Cloud Run job $JOB")
   6. Create the service account $SCHED_SA_NAME, allowed to run that job only
   7. Run the job every minute with Cloud Scheduler ($SCHEDULE_NAME)
+
+Cost: Google bills you for this, not Keyll. Cloud Run charges at least a minute for each run, so a run every minute
+is about \$45 a month in us-central1 after the free tier. To avoid that, run the watcher on a server you already
+have: --target onprem.
 PLAN
 fi
 cat <<PLAN
@@ -137,18 +185,29 @@ fi
 gcloud services enable "${APIS[@]}" "${G[@]}"
 
 step "Custom role $ROLE_ID"
-if gcloud iam roles describe "$ROLE_ID" "${G[@]}" >/dev/null 2>&1; then
-  gcloud iam roles update "$ROLE_ID" --permissions "$PERMISSIONS" "${G[@]}" >/dev/null
-else
-  gcloud iam roles create "$ROLE_ID" --title "Keyll watcher" --stage GA \
-    --description "Read per-key request counts and swap API key restrictions. No access to key strings." \
-    --permissions "$PERMISSIONS" "${G[@]}" >/dev/null
+# Google keeps the name of a role that uninstall.sh deleted, and gives the role back for 7 days.
+restore_role() {
+  gcloud iam roles undelete "$ROLE_ID" "${G[@]}" >/dev/null ||
+    die "The role $ROLE_ID was deleted, and Google blocks its name for up to 44 days. Run this again with another name: --role-id ${ROLE_ID}2"
+  update_role
+}
+update_role() { gcloud iam roles update "$ROLE_ID" --permissions "$PERMISSIONS" "${G[@]}" >/dev/null; }
+if DELETED="$(gcloud iam roles describe "$ROLE_ID" "${G[@]}" --format 'value(deleted)' 2>/dev/null)"; then
+  if [[ "$DELETED" == [Tt]rue ]]; then restore_role; else update_role; fi
+elif ! retry gcloud iam roles create "$ROLE_ID" --title "Keyll watcher" --stage GA \
+  --description "Read per-key request counts and swap API key restrictions. No access to key strings." \
+  --permissions "$PERMISSIONS" "${G[@]}" >/dev/null; then
+  said 'already exists|deleted' || exit 1
+  restore_role
 fi
 
 step "Service account $SA_NAME"
-gcloud iam service-accounts describe "$SA" "${G[@]}" >/dev/null 2>&1 ||
-  gcloud iam service-accounts create "$SA_NAME" --display-name "Keyll watcher" "${G[@]}"
-gcloud projects add-iam-policy-binding "$PROJECT" --member "serviceAccount:$SA" --role "$ROLE" --condition None --quiet >/dev/null
+NEW_SA=0
+if ! gcloud iam service-accounts describe "$SA" "${G[@]}" >/dev/null 2>&1; then
+  retry gcloud iam service-accounts create "$SA_NAME" --display-name "Keyll watcher" "${G[@]}"
+  NEW_SA=1
+fi
+retry gcloud projects add-iam-policy-binding "$PROJECT" --member "serviceAccount:$SA" --role "$ROLE" --condition None --quiet >/dev/null
 
 if [[ "$TARGET" == "onprem" ]]; then
   step "Credentials for $SA_NAME"
@@ -156,11 +215,15 @@ if [[ "$TARGET" == "onprem" ]]; then
   umask 077
   CREDS_FILE="$OUT_DIR/keyll-watcher-credentials.json"
   if [[ "$CREDENTIALS" == "wif" ]]; then
-    gcloud iam service-accounts add-iam-policy-binding "$SA" --member "$WIF_PRINCIPAL" --role roles/iam.workloadIdentityUser "${G[@]}" >/dev/null
+    retry gcloud iam service-accounts add-iam-policy-binding "$SA" --member "$WIF_PRINCIPAL" --role roles/iam.workloadIdentityUser "${G[@]}" >/dev/null
     gcloud iam workload-identity-pools create-cred-config "$WIF_PROVIDER" --service-account "$SA" \
       --credential-source-file "$WIF_TOKEN_FILE" --output-file "$CREDS_FILE" --quiet
   else
-    gcloud iam service-accounts keys create "$CREDS_FILE" --iam-account "$SA" "${G[@]}"
+    if ! retry gcloud iam service-accounts keys create "$CREDS_FILE" --iam-account "$SA" "${G[@]}"; then
+      said 'disableServiceAccountKeyCreation|Key creation is not allowed' &&
+        die "Your organisation doesn't allow service account keys. Use --credentials wif instead: see deploy/README.md."
+      exit 1
+    fi
   fi
   cat > "$OUT_DIR/keyll-watcher.env" <<ENVFILE
 # Keyll watcher settings for $PROJECT. Readable only by you: it holds the watcher token.
@@ -187,7 +250,7 @@ Run the watcher with Docker, systemd or Kubernetes: see deploy/README.md. With D
     <watcher image> node bin/keyll-watcher.mjs loop 60
 
 It's in $MODE mode: it won't block any key. To allow blocks, set KEYLL_MODE=enforce in keyll-watcher.env and restart it.
-Remove the Google side later with: ./uninstall.sh --project $PROJECT --target onprem
+Remove the Google side later with: ./uninstall.sh --project $PROJECT --target onprem$ROLE_FLAG
 DONE
   exit 0
 fi
@@ -196,44 +259,93 @@ step "Secret $SECRET"
 if gcloud secrets describe "$SECRET" "${G[@]}" >/dev/null 2>&1; then
   printf %s "$TOKEN" | gcloud secrets versions add "$SECRET" --data-file=- "${G[@]}" >/dev/null
 else
-  printf %s "$TOKEN" | gcloud secrets create "$SECRET" --replication-policy automatic --data-file=- "${G[@]}" >/dev/null
+  create_secret() { printf %s "$TOKEN" | gcloud secrets create "$SECRET" --replication-policy automatic --data-file=- "${G[@]}"; }
+  retry create_secret >/dev/null
 fi
-gcloud secrets add-iam-policy-binding "$SECRET" --member "serviceAccount:$SA" --role roles/secretmanager.secretAccessor "${G[@]}" >/dev/null
+retry gcloud secrets add-iam-policy-binding "$SECRET" --member "serviceAccount:$SA" --role roles/secretmanager.secretAccessor "${G[@]}" >/dev/null
 unset TOKEN
 
 step "Cloud Run job $JOB"
 ENV_VARS="KEYLL_URL=${KEYLL_URL},KEYLL_WORKSPACE_ID=${WORKSPACE_ID},KEYLL_WATCHER_ID=${WATCHER_ID},KEYLL_MODE=${MODE},GCP_PROJECT=${PROJECT}"
 [[ -n "$PUBLIC_KEY" ]] && ENV_VARS="${ENV_VARS},KEYLL_PUBLIC_KEYS=${PUBLIC_KEY}"
+# 512Mi and 1 CPU are the least that Cloud Run accepts for a job.
 DEPLOY=(gcloud run jobs deploy "$JOB" --region "$REGION" --service-account "$SA" --set-env-vars "$ENV_VARS"
-  --set-secrets "KEYLL_TOKEN=${SECRET}:latest" --task-timeout 55s --max-retries 0 --tasks 1 --memory 256Mi --cpu 1 "${G[@]}")
-if [[ -n "$IMAGE" ]]; then
-  "${DEPLOY[@]}" --image "$IMAGE"
-elif ! "${DEPLOY[@]}" --source "$HERE"; then
-  NUMBER="$(gcloud projects describe "$PROJECT" --format 'value(projectNumber)')"
+  --set-secrets "KEYLL_TOKEN=${SECRET}:latest" --task-timeout 55s --max-retries 0 --tasks 1 --memory 512Mi --cpu 1 "${G[@]}")
+if [[ -n "$IMAGE" ]]; then DEPLOY+=(--image "$IMAGE"); else DEPLOY+=(--source "$HERE"); fi
+
+# Cloud Build runs as one of Google's own service accounts. Many projects never gave it a role.
+BUILD_ACCOUNT='[0-9]+(-compute@developer|@cloudbuild)\.gserviceaccount\.com'
+build_account_refused() {
+  [[ -z "$IMAGE" ]] && said "default service account is missing required IAM permissions|${BUILD_ACCOUNT} does not have|permission denied for service account ${BUILD_ACCOUNT}|Build failed\. The service has encountered an internal error"
+}
+find_build_account() {
+  BUILDER="$(grep -oE "$BUILD_ACCOUNT" "$ERR" | head -n 1 || true)"
+  [[ -n "$BUILDER" ]] || BUILDER="$(gcloud projects describe "$PROJECT" --format 'value(projectNumber)')-compute@developer.gserviceaccount.com"
+}
+build_account_has_role() {
+  local roles
+  roles="$(gcloud projects get-iam-policy "$PROJECT" --flatten 'bindings[].members' \
+    --filter "bindings.members:serviceAccount:$BUILDER" --format 'value(bindings.role)' 2>/dev/null || true)"
+  grep -qE '^roles/(run\.builder|editor|owner)$' <<< "$roles"
+}
+grant_build_role() {
+  local answer=""
   cat >&2 <<HELP
 
-The build failed. In projects created after mid-2024, Cloud Build runs as the Compute Engine default service
-account, which needs the Cloud Run Builder role first. If you're happy to grant it, run this and then re-run
-the install:
+Cloud Build isn't allowed to build the watcher yet. In this project it runs as Google's service account
+  $BUILDER
+which needs the role Cloud Run Builder (roles/run.builder): read the uploaded code, store the image, write logs.
+Every build in this project that runs as this account gets it too.
+HELP
+  if [[ $YES -eq 0 ]]; then
+    read -r -p "Grant it now? [y/N] " answer || true
+  fi
+  if [[ ! "$answer" =~ ^[Yy] ]]; then
+    cat >&2 <<HELP
+
+Not granted. To do it yourself, run this, wait two minutes and run the install again:
 
   gcloud projects add-iam-policy-binding $PROJECT \\
-    --member serviceAccount:${NUMBER}-compute@developer.gserviceaccount.com --role roles/run.builder
+    --member serviceAccount:$BUILDER --role roles/run.builder --condition None
 HELP
-  exit 1
-fi
+    exit 1
+  fi
+  gcloud projects add-iam-policy-binding "$PROJECT" --member "serviceAccount:$BUILDER" --role roles/run.builder --condition None --quiet >/dev/null
+}
+
+BUILDER="" TRIES=0
+until watch_errors "${DEPLOY[@]}"; do
+  TRIES=$((TRIES + 1))
+  if build_account_refused; then
+    if [[ -z "$BUILDER" ]]; then
+      find_build_account
+      build_account_has_role || grant_build_role
+    fi
+    [[ $TRIES -le 3 ]] || die "$BUILDER has the role it needs, but Google still refuses the build. Wait a few minutes and run the install again."
+    echo "Google needs a couple of minutes to apply a new role. Trying again in a minute." >&2
+    sleep 60
+  elif [[ $NEW_SA -eq 1 && $TRIES -le 3 ]] && said "${SA}.*(does not exist|may not exist)|Permission denied on secret"; then
+    echo "Google isn't ready to use $SA_NAME yet. Trying again in 20 seconds." >&2
+    sleep 20
+  elif said 'PERMISSION_DENIED|does not have permission|permission .*denied'; then
+    die "Google refused the deploy because a permission is missing. Its message above says which one. You're signed in as ${ACCOUNT:-unknown}."
+  else
+    die "The deploy failed. Google's message above says why."
+  fi
+done
 
 step "Scheduler identity $SCHED_SA_NAME"
 gcloud iam service-accounts describe "$SCHED_SA" "${G[@]}" >/dev/null 2>&1 ||
-  gcloud iam service-accounts create "$SCHED_SA_NAME" --display-name "Keyll watcher scheduler" "${G[@]}"
-gcloud run jobs add-iam-policy-binding "$JOB" --region "$REGION" --member "serviceAccount:$SCHED_SA" --role roles/run.invoker "${G[@]}" >/dev/null
+  retry gcloud iam service-accounts create "$SCHED_SA_NAME" --display-name "Keyll watcher scheduler" "${G[@]}"
+retry gcloud run jobs add-iam-policy-binding "$JOB" --region "$REGION" --member "serviceAccount:$SCHED_SA" --role roles/run.invoker "${G[@]}" >/dev/null
 
 step "Every-minute schedule"
 URI="https://run.googleapis.com/v2/projects/${PROJECT}/locations/${REGION}/jobs/${JOB}:run"
 SCHED=(--location "$REGION" --schedule "* * * * *" --uri "$URI" --http-method POST --oauth-service-account-email "$SCHED_SA" "${G[@]}")
 if gcloud scheduler jobs describe "$SCHEDULE_NAME" --location "$REGION" "${G[@]}" >/dev/null 2>&1; then
-  gcloud scheduler jobs update http "$SCHEDULE_NAME" "${SCHED[@]}" >/dev/null
+  retry gcloud scheduler jobs update http "$SCHEDULE_NAME" "${SCHED[@]}" >/dev/null
 else
-  gcloud scheduler jobs create http "$SCHEDULE_NAME" "${SCHED[@]}" >/dev/null
+  retry gcloud scheduler jobs create http "$SCHEDULE_NAME" "${SCHED[@]}" >/dev/null
 fi
 gcloud run jobs execute "$JOB" --region "$REGION" "${G[@]}" >/dev/null || true
 
@@ -245,5 +357,5 @@ It's in $MODE mode.$([[ "$MODE" == "dry-run" ]] && printf '%s' " It won't block 
   gcloud run jobs update $JOB --project $PROJECT --region $REGION --update-env-vars KEYLL_MODE=enforce")
 
 Logs: gcloud logging read 'resource.type="cloud_run_job" AND resource.labels.job_name="$JOB"' --project $PROJECT --limit 20
-Remove everything: ./uninstall.sh --project $PROJECT --region $REGION
+Remove everything: ./uninstall.sh --project $PROJECT --region $REGION$ROLE_FLAG
 DONE

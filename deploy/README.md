@@ -1,6 +1,6 @@
 # Running the watcher outside Cloud Run
 
-The Google Cloud watcher runs anywhere Node 22+ or Docker runs: your own servers, another cloud, a Kubernetes cluster. It only needs outbound HTTPS to Google's APIs and to Keyll. Nothing needs to reach it.
+The Google Cloud watcher runs anywhere Node 22+ or Docker runs: your own servers, another cloud, a Kubernetes cluster. It only needs outbound HTTPS to Google's APIs and to Keyll. Nothing needs to reach it. It also saves you Cloud Run's bill, about $45 a month: see [the watcher README](../README.md#install).
 
 This page is about the Google Cloud watcher. The Anthropic, OpenAI and OpenRouter watchers always run on your own server, with `docker-compose.ai.yml`, and Resend with `docker-compose.resend.yml`. The dashboard's Connect page gives you their commands, and [the watcher README](../README.md) explains them.
 
@@ -25,7 +25,7 @@ This creates the same four-permission role and service account as the Cloud Run 
 
 **Workload identity federation** (`--credentials wif`) is the safer choice. Nothing long-lived is stored: the watcher trades a short-lived token from your own identity provider for a Google token. That provider can be a Kubernetes cluster's service account tokens, Azure, GitHub, or any OIDC or SAML provider. You need a workload identity pool and provider in the project first. Google's guide is "Configure workload identity federation with other identity providers".
 
-**A service account key** (`--credentials key`) works anywhere, with no setup. But the key is a long-lived secret: anyone who copies the file can act as the watcher. Many organisations block key creation with the `iam.disableServiceAccountKeyCreation` policy.
+**A service account key** (`--credentials key`) works anywhere, with no setup. But the key is a long-lived secret: anyone who copies the file can act as the watcher. Many organisations block key creation with the `iam.disableServiceAccountKeyCreation` policy. The script tells you if yours does.
 
 On GKE, use Workload Identity and skip both. The metadata server provides credentials, as on Cloud Run.
 
@@ -45,4 +45,4 @@ Set `KEYLL_MODE=enforce` in `keyll-watcher.env` and restart. As with Cloud Run, 
 
 ## Uninstall
 
-Stop the watcher, then run `./uninstall.sh --project my-app-prod`. Deleting the service account cuts off any key or federated access at once.
+Stop the watcher, then run `./uninstall.sh --project my-app-prod --target onprem`. Deleting the service account cuts off any key or federated access at once.

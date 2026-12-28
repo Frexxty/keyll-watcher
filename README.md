@@ -130,7 +130,11 @@ The Keyll dashboard's Connect page gives you the exact commands, with your works
   --keyll-url https://app.keyll.cloud --workspace-id <workspace id> --watcher-id <watcher id>
 ```
 
-The script lists every change and asks first. It creates the custom role and service account above, stores the watcher token in Secret Manager (it asks for it, hidden), builds this directory with Cloud Build, and runs it every minute with Cloud Scheduler. To run it on your own servers instead, add `--target onprem`: see [deploy/README.md](deploy/README.md). `./uninstall.sh` removes everything it created.
+The script lists every change and asks first. It creates the custom role and service account above, stores the watcher token in Secret Manager (it asks for it, hidden), builds this directory with Cloud Build, and runs it every minute with Cloud Scheduler. To run it on your own servers instead, add `--target onprem`: see [deploy/README.md](deploy/README.md). `./uninstall.sh` removes everything it created, and says so if something couldn't be removed.
+
+Cloud Build needs the Cloud Run Builder role to build the watcher, and many projects don't have that set up. The script then asks before it grants it.
+
+**What Cloud Run costs.** Google bills each run of a job for at least a minute, with at least 1 vCPU and 512 MiB. One run a minute is about $45 a month in us-central1 after the free tier, or $50 if other projects on your billing account already use that up. Some regions cost more. On a server you already have, there's no Cloud Run bill. (Google's list prices, December 2026.)
 
 **Anthropic, OpenAI, OpenRouter**, with Docker on any server:
 
